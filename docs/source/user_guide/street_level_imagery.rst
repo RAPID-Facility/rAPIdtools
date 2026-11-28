@@ -480,10 +480,8 @@ Some notes on reading the table:
   SAM 3 on every frame, 2 of the 4 lots were seen in three frames and
   reported; on every fifth frame, none. Mapillary's outlines reported 1.
   Every standing house was seen in 16 frames or more, so a low
-  ``frames_seen`` against ``frames_expected`` flags such a lot. The touch
-  and point cloud methods placed no structure on any of the four. The
-  prompt row was counted before the burned lots were found and still
-  includes them.
+  ``frames_seen`` against ``frames_expected`` flags such a lot. None of
+  the three discovery methods placed a structure on any of the four.
 - With the point cloud method the rear of most houses is assumed. A house
   split in two usually has a tree hiding the middle of its facade.
   Structures that span neighbors mostly come from a fence that Mapillary
