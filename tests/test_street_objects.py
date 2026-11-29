@@ -5,6 +5,7 @@ import logging
 import math
 import threading
 from io import BytesIO
+from pathlib import Path
 
 import mapbox_vector_tile
 import numpy as np
@@ -32,6 +33,7 @@ from rapidtools.processing.street_objects import (
     mapillary_vocabulary,
     resolve_classes,
 )
+from rapidtools.processing.street_tiles import tile_layout
 
 CAMERA_HEIGHT = 2.4
 ROAD_LON, ROAD_LAT = -117.45, 47.70
@@ -418,6 +420,56 @@ def test_min_observations_and_frame_spacing(region, tmp_path):
     assert len(result) == 1
     assert result[0].attributes['localization'] == 'single_view'
     assert result[0].attributes['n_observations'] == 1
+
+
+def test_listing_times_order_the_frames_and_second_uploads_are_left_out(
+    region, tmp_path
+):
+    """The coverage tiles' capture time thins a sequence and exposes twins."""
+    from rapidtools.processing import street_objects as so
+
+    assert so._captured_at({'capture_time_ms': 1_700_000_000_000}).startswith(
+        '2023-11-14T22:13:20'
+    )
+    survey = list(_survey(n_frames=6, spacing_m=2.0))
+    twins = [
+        _frame(
+            f'twin{i}',
+            image.properties['computed_geometry']['coordinates'],
+            90.0,
+            image.properties['detections']['data'],
+            sequence='seq2',
+            captured=image.properties['capture_date'],
+        )
+        for i, image in enumerate(survey)
+    ]
+
+    class TimedClient(FakeClient):
+        def fetch_images_in_bbox(self, bbox, **kwargs):
+            listed = super().fetch_images_in_bbox(bbox, **kwargs)
+            for image in listed:
+                # Only the day survives as text; the time is in milliseconds.
+                image.properties['capture_date'] = '2025-08-20'
+                image.properties['capture_time_ms'] = 1_755_684_000_000 + 1000 * int(
+                    image.id[-1]
+                )
+            return listed
+
+    def fetched(spacing):
+        client = TimedClient(ImageCollection(survey + twins))
+        MapillaryFeatureExtractor(
+            classes=['cars'],
+            client=client,
+            region=region,
+            frame_spacing_m=spacing,
+            save_directory=tmp_path,
+        )()
+        return sorted(
+            i for call in client.calls if call[0] == 'by_ids' for i in call[1]
+        )
+
+    assert len(fetched(0.0)) == 6  # one of each photo
+    assert len(fetched(4.0)) == 3  # 10 m of route, one frame per 4 m
 
 
 def test_frames_are_fetched_in_batches_and_payloads_dropped(region, tmp_path):
@@ -1236,3 +1288,211 @@ def test_cropper_survives_missing_or_broken_downloads(detected, tmp_path, caplog
     with caplog.at_level(logging.ERROR):
         out = cropper(collection)
     assert 'Failed to crop image' in caplog.text
+
+
+# ==========================================
+# Overhead evidence
+# ==========================================
+def _from_above(lon, lat, half_m=1.0):
+    """A square of ``2 * half_m`` meters around a point, in longitude/latitude."""
+    from shapely.geometry import box
+
+    south_west = destination_point(
+        *destination_point(lon, lat, 180, half_m), 270, half_m
+    )
+    north_east = destination_point(*destination_point(lon, lat, 0, half_m), 90, half_m)
+    return box(*south_west, *north_east)
+
+
+def test_overhead_evidence_joins_the_fusion(region, tmp_path):
+    from rapidtools.processing.aerial_evidence import AerialEvidence
+
+    with pytest.raises(TypeError, match='aerial'):
+        MapillaryFeatureExtractor(
+            classes=['cars'], client=FakeClient(_survey()), aerial='cars.geojson'
+        )
+    with pytest.raises(TypeError, match='aerial'):
+        MapillaryFeatureExtractor(
+            classes=['cars'], client=FakeClient(_survey()), aerial={'cars': 'x'}
+        )
+    # A car behind the houses, 35 m off the road: no street frame looks there.
+    hidden = destination_point(*destination_point(ROAD_LON, ROAD_LAT, 90, 8), 0, 35)
+    frames = list(_survey(with_ego=False)) + _second_pass(dx_m=4.0)
+    evidence = AerialEvidence([_from_above(*CAR_POSITION), _from_above(*hidden)])
+    result = MapillaryFeatureExtractor(
+        classes=['cars'],
+        client=FakeClient(ImageCollection(frames)),
+        region=region,
+        camera_height_m=CAMERA_HEIGHT,
+        reid=True,
+        reid_embedder=SameLookEmbedder(),
+        reid_max_distance_m=8.0,
+        save_directory=tmp_path,
+        aerial={'cars': evidence},
+    )()
+    by_source = {a.attributes['sources']: a for a in result}
+    assert sorted(by_source) == ['aerial', 'both']
+    above = by_source['aerial']
+    assert above.attributes['observations'] == []
+    assert above.attributes['n_observations'] == 0
+    assert above.attributes['label'] is None and above.attributes['source'] == 'aerial'
+    assert above.attributes['localization'] == 'aerial'
+    assert haversine_m(above.geometry.x, above.geometry.y, *hidden) < 0.5
+    # The street passes still merge by appearance as before:
+    assert by_source['both'].attributes['reid_merged'] == 2
+
+
+# ==========================================
+# Small objects on full-resolution tiles
+# ==========================================
+class FakeTileSAM3:
+    """Finds one hydrant, wherever a tile of a frame shows it."""
+
+    def __init__(self, cameras, target, tile_side):
+        self.cameras, self.target, self.side = cameras, target, tile_side
+        self.prompts = []
+        self.tiles = 0
+
+    def run_inference(self, image_inputs, prompt, threshold, mask_threshold, **kw):
+        self.prompts.append(prompt)
+        masks, scores = [], []
+        for path in image_inputs:
+            self.tiles += 1
+            assert Image.open(path).size == (self.side, self.side)
+            image_id, left, top = Path(path).stem.rsplit('_', 2)
+            camera = self.cameras[image_id]
+            x0, y_top, x1, y_bottom = _box_for(camera, 0.0, self.target, 0.012)
+            mask = np.zeros((1, self.side, self.side), bool)
+            cols = (np.arange(self.side) + int(left)) % WIDTH
+            rows = np.arange(self.side) + int(top)
+            inside = np.outer(
+                (rows >= (y_bottom - 0.035) * HEIGHT) & (rows < y_bottom * HEIGHT),
+                (cols >= x0 * WIDTH) & (cols < x1 * WIDTH),
+            )
+            mask[0] = inside
+            masks.append(mask if inside.any() else None)
+            scores.append([0.9] if inside.any() else None)
+        return ModelOutput(
+            masks=masks, bounding_boxes=None, raw_response={'scores': scores}
+        )
+
+
+def _hydrant_survey(n_frames=16, spacing_m=2.0):
+    cameras = {
+        f'img{i:02d}': destination_point(ROAD_LON, ROAD_LAT, 90, spacing_m * i)
+        for i in range(n_frames)
+    }
+    frames = ImageCollection(
+        [
+            _frame(key, camera, 0.0, [], captured=f'2025-08-20T10:00:{n:02d}')
+            for n, (key, camera) in enumerate(cameras.items())
+        ]
+    )
+    target = destination_point(*destination_point(ROAD_LON, ROAD_LAT, 90, 15), 0, 9)
+    return cameras, frames, target
+
+
+def test_small_objects_are_searched_on_full_resolution_tiles(region, tmp_path):
+    cameras, frames, target = _hydrant_survey()
+    client = FakeClient(frames)
+    side = tile_layout(WIDTH, HEIGHT, is_pano=True)[0][2]
+    sam = FakeTileSAM3(cameras, target, side)
+    ext = MapillaryFeatureExtractor(
+        classes=['fire hydrants'],
+        client=client,
+        region=region,
+        detection_source={'fire hydrants': 'sam3_tiles'},
+        sam3_prompts={'fire hydrants': 'fire hydrant'},
+        sam3_model=sam,
+        sam3_tile_spacing_m=3.5,
+        save_directory=tmp_path,
+        ego_filter=False,
+    )
+    result = ext()
+    # Every second frame was searched, at full resolution, tile by tile.
+    searched = ext._examined['fire hydrants']
+    assert len(searched) == 8
+    assert sorted(client.downloaded) == sorted(
+        f'https://img/{key}_original.jpg' for key in searched
+    )
+    assert sam.tiles == 8 * len(tile_layout(WIDTH, HEIGHT, is_pano=True))
+    assert set(sam.prompts) == {'fire hydrant'}
+    # Nothing is left behind: neither the frames nor their tiles.
+    assert not list((tmp_path / 'images').glob('*_original.jpg'))
+    assert not list((tmp_path / 'tiles').iterdir())
+    # The hydrant is one object, where it stands.
+    assert len(result) == 1
+    asset = next(iter(result))
+    assert asset.attributes['source'] == 'sam3'
+    assert haversine_m(asset.geometry.x, asset.geometry.y, *target) < 0.6
+    assert asset.attributes['n_images'] >= 5
+    # The tiles do not show the ground next to the camera, so a frame says
+    # nothing about it.
+    assert ext._clear_from['fire hydrants'] == pytest.approx(4.8, abs=0.1)
+
+
+def test_full_resolution_frames_can_be_kept_and_failed_ones_are_skipped(
+    region, tmp_path
+):
+    cameras, frames, target = _hydrant_survey(n_frames=8)
+    client = FakeClient(frames)
+    side = tile_layout(WIDTH, HEIGHT, is_pano=True)[0][2]
+    ext = MapillaryFeatureExtractor(
+        classes=['fire hydrants'],
+        client=client,
+        region=region,
+        detection_source='sam3_tiles',
+        sam3_model=FakeTileSAM3(cameras, target, side),
+        sam3_tile_spacing_m=0.0,
+        keep_full_resolution=True,
+        save_directory=tmp_path,
+        ego_filter=False,
+    )
+    download = client._download_image
+
+    def flaky(url, destination):
+        if 'img03' in url:
+            return False  # no such file
+        if 'img04' in url:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(b'not a picture')
+            return True
+        return download(url, destination)
+
+    client._download_image = flaky
+    ext()
+    assert len(ext._examined['fire hydrants']) == 6
+    assert len(list((tmp_path / 'images').glob('*_original.jpg'))) == 7
+    with pytest.raises(ValueError, match='sam3_tiles'):
+        MapillaryFeatureExtractor(
+            classes=['fire hydrants'], client=client, detection_source='tiles'
+        )
+
+
+def test_classes_on_the_ground_are_read_as_surfaces(region, tmp_path, monkeypatch):
+    from rapidtools.processing import street_objects
+
+    seen = {}
+    real = street_objects.fuse_observations
+
+    def spy(observations, frames=None, **kwargs):
+        seen[observations[0].label] = (kwargs['flat'], kwargs['split_instances'])
+        return real(observations, frames, **kwargs)
+
+    monkeypatch.setattr(street_objects, 'fuse_observations', spy)
+    survey = _survey(n_frames=5, with_ego=False)
+    for image in survey:
+        car = image.properties['detections']['data'][0]
+        image.properties['detections']['data'].append(
+            {'value': 'construction--flat--driveway', 'geometry': car['geometry']}
+        )
+    ext = MapillaryFeatureExtractor(
+        classes=['cars', 'driveways'],
+        client=FakeClient(survey),
+        region=region,
+        save_directory=tmp_path,
+        ego_filter=False,
+    )
+    ext()
+    assert seen[CAR] == (False, True)
+    assert seen['construction--flat--driveway'] == (True, False)

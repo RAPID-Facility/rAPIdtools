@@ -435,6 +435,7 @@ def test_get_tile_image_data_basic(client, requests_mock):
     assert asset.path == (client.save_dir / '111.jpg').resolve()
     props = asset.properties
     assert props['capture_date'] == '2023-11-14'
+    assert props['capture_time_ms'] == 1_700_000_000_000  # orders the frames
     assert props['is_pano'] is True
     for removed in (
         'id',

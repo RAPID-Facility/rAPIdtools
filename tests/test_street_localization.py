@@ -200,6 +200,21 @@ def test_thin_frames():
     assert thin_frames(frames, 10) == {'a', 'c', 'e'}
 
 
+def test_thin_frames_without_usable_times():
+    """A listing with only the capture day still thins: by position."""
+    day = '2025-01-01'
+    # Ids in an order that jumps back and forth along the route:
+    order = [0, 7, 3, 9, 1, 5, 8, 2, 6, 4]
+    frames = [
+        (f'{k:02d}', *destination_point(LON0, LAT0, 90, 1.5 * step), day, 's')
+        for k, step in enumerate(order)
+    ]
+    kept = thin_frames(frames, 3.0)
+    assert 4 <= len(kept) <= 5  # 13.5 m of route, one frame per 3 m
+    spots = sorted(1.5 * order[int(k)] for k in kept)
+    assert all(b - a >= 3.0 - 1e-6 for a, b in zip(spots, spots[1:], strict=False))
+
+
 def test_cluster_observations_groups_nearby_views():
     near = []
     for i, (bearing, dist) in enumerate(((0, 1.0), (90, 1.5), (180, 0.5))):

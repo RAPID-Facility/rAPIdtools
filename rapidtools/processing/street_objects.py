@@ -114,6 +114,7 @@ from rapidtools.data_sources.mapillary_client import (
 )
 
 from . import outlines
+from .aerial_evidence import AerialEvidence
 from .reid import DEFAULT_MIN_WIDTH_PX, DEFAULT_REID_MODEL
 from .step import Stage
 from .street_footprints import footprint_sightings
@@ -136,6 +137,7 @@ from .street_structures import (
     is_structure_label,
     structure_attributes,
 )
+from .street_tiles import cut_tile, ground_range_m, join_tile_masks, tile_layout
 from .street_tracking import (
     CameraFrame,
     discover_objects,
@@ -195,6 +197,7 @@ _CLASS_ALIASES: dict[str, tuple[str, ...]] = {
     'mailbox': ('object--mailbox',),
     'manhole': ('object--manhole',),
     'catch basin': ('object--catch-basin',),
+    'driveway': ('construction--flat--driveway',),
     'person': ('human--person--individual',),
     'pedestrian': ('human--person--individual',),
     'building': ('construction--structure--building',),
@@ -237,7 +240,7 @@ _LOCALIZATION_METHODS = (
     'voting',
     'cluster',
 )
-_DETECTION_SOURCES = ('auto', 'mapillary', 'sam3', 'map_features')
+_DETECTION_SOURCES = ('auto', 'mapillary', 'sam3', 'sam3_tiles', 'map_features')
 # ``simplify_tolerance`` is capped at this share of an outline's longest side.
 _RELATIVE_TOLERANCE = 0.01
 # A structure found from the point cloud is a building the footprint layer
@@ -439,6 +442,8 @@ def _camera_frame(frame: dict[str, Any]) -> CameraFrame:
 
 def _captured_at(props: dict[str, Any]) -> str | None:
     value = props.get('captured_at')
+    if value is None:
+        value = props.get('capture_time_ms')  # coverage tiles
     if isinstance(value, (int, float)):
         from datetime import UTC, datetime
 
@@ -453,8 +458,10 @@ _OPTION_DEFAULTS: dict[str, Any] = {
     'fusion_range_m': 30.0,
     'cell_m': None,
     'occupancy_threshold': 0.6,
+    'strong_views': None,
     'min_range_m': 2.0,
     'bearing_sigma_deg': 0.75,
+    'aerial': None,
     # Structures from the point cloud:
     'structure_range_m': 40.0,
     'min_gap_m': 1.0,
@@ -478,6 +485,11 @@ _OPTION_DEFAULTS: dict[str, Any] = {
     'sam3_mask_threshold': 0.5,
     'sam3_image_size': '1024',
     'sam3_batch_size': 4,
+    'sam3_tile_px': 1024,
+    'sam3_tile_overlap': 0.125,
+    'sam3_tile_elevation_deg': (-26.5, 0.5),
+    'sam3_tile_spacing_m': 10.0,
+    'keep_full_resolution': False,
     'load_in_4bit': True,
     'device': 'auto',
     # Appearance re-identification:
@@ -550,7 +562,10 @@ class MapillaryFeatureExtractor:
             as utility poles and hydrants, Mapillary detections for the rest,
             SAM 3 for unresolved classes), ``'mapillary'`` (detections only;
             skip unresolved classes with a warning), ``'sam3'`` (SAM 3 for
-            every class) or ``'map_features'`` (only Mapillary's
+            every class), ``'sam3_tiles'`` (SAM 3 on tiles of the
+            full-resolution frames, for objects too small to find in a
+            thumbnail, such as fire hydrants; see the ``sam3_tile_*``
+            options) or ``'map_features'`` (only Mapillary's
             pre-triangulated map features; other classes are skipped). A
             mapping chooses per class and leaves the rest on ``'auto'``:
             ``{'buildings': 'sam3'}`` segments every building on its own
@@ -609,11 +624,15 @@ class MapillaryFeatureExtractor:
         camera_height_m (float):
             Camera height above the road, used for single-view ranges.
             Defaults to 2.4 (roof-mounted rig).
-        min_object_width_m (float):
+        min_object_width_m (float | None):
             Objects narrower than this, judged from the outline's angular
             width at the estimated distance, are fragments or false
             detections and are dropped. Resolution-independent and tolerant
-            of partial occlusion. Defaults to 1.0.
+            of partial occlusion. ``None`` (the default) lets ``'fusion'``
+            take it per class from the sightings themselves, the typical
+            width of an outline between 0.2 and 1 m (1 m for vehicles,
+            about 0.3 m for fire hydrants), and is 1.0 for the other
+            methods.
         assumed_depth_m (float):
             Depth given to a structure's footprint when the survey saw
             less of it; the ``depth_source`` attribute then reads
@@ -658,9 +677,25 @@ class MapillaryFeatureExtractor:
       m.
     - ``occupancy_threshold`` (*float*): Share of the range-weighted votes on a
       ground cell that must say "occupied" in ``'fusion'``. Defaults to 0.6.
+    - ``strong_views`` (*int | None*): Frames that, outlining the same spot
+      from three or more directions, keep an object the vote turns down
+      because most frames in range show nothing (a hydrant behind a bush, or
+      one the detector often misses). Such objects have a ``vote_share``
+      under ``occupancy_threshold`` and are worth a look by
+      :class:`~rapidtools.processing.verification.DetectionVerifier`. ``0``
+      keeps only what the vote accepts; ``None`` (the default) uses 5 for
+      classes with outlines under a meter wide and 0 for the rest.
     - ``min_range_m`` (*float*): Closest plausible object. Defaults to 2.0.
     - ``bearing_sigma_deg`` (*float*): One-sigma bearing error of a sighting.
       Defaults to 0.75.
+    - ``aerial`` (*AerialEvidence | Mapping[str, AerialEvidence] | None*):
+      Detections of a class in an overhead image of the same area, fused with
+      the street frames in ``'fusion'`` (see
+      :class:`~rapidtools.processing.aerial_evidence.AerialEvidence`). A
+      mapping gives one per class (keys as in ``classes``); a single one is
+      used for every class placed by fusion. Assets then carry ``sources``
+      (``'both'``, ``'street'`` or ``'aerial'``); those only the image shows
+      have no observations. Defaults to ``None``.
 
     **Structures from the point cloud** (``'points'``, the default for
     buildings):
@@ -744,6 +779,23 @@ class MapillaryFeatureExtractor:
       (default) or ``'2048'``.
     - ``sam3_batch_size`` (*int*): Thumbnails per SAM 3 inference call.
       Defaults to 4.
+    - ``sam3_tile_px`` (*int*): Side of the tiles ``'sam3_tiles'`` cuts from
+      a full-resolution frame. Defaults to 1024.
+    - ``sam3_tile_overlap`` (*float*): Share of a tile the next one repeats,
+      so that an object on a seam is whole in one of them. Defaults to
+      0.125.
+    - ``sam3_tile_elevation_deg`` (*tuple[float, float]*): Band of a
+      panorama that is tiled, as its lowest and highest elevation. Defaults
+      to ``(-26.5, 0.5)``: one row of tiles for a 13,504 pixel panorama,
+      showing the ground from about 5 m out. Objects cut by the lower edge
+      of the band are left out, and frames say nothing about the ground
+      nearer than it shows. Perspective frames are tiled whole.
+    - ``sam3_tile_spacing_m`` (*float*): One frame per this many meters is
+      searched on tiles. Defaults to 10: SAM 3 finds a hydrant in three of
+      four full-resolution frames at 30 m, so few frames are needed.
+    - ``keep_full_resolution`` (*bool*): Keep the full-resolution frames
+      (about 7 MB per panorama) in ``save_directory`` after their tiles
+      were searched. Defaults to ``False``.
     - ``load_in_4bit`` (*bool*): Load SAM 3 with 4-bit quantization. Defaults
       to ``True``.
     - ``device`` (*str*): Compute device for SAM 3 (``'auto'``, ``'cuda'``,
@@ -876,7 +928,7 @@ class MapillaryFeatureExtractor:
         min_observations: int = 1,
         frame_spacing_m: float = 0.0,
         camera_height_m: float = 2.4,
-        min_object_width_m: float = 1.0,
+        min_object_width_m: float | None = None,
         assumed_depth_m: float = 10.0,
         reid: bool = False,
         label_mapper: Any = None,
@@ -914,9 +966,9 @@ class MapillaryFeatureExtractor:
         for value in chosen:
             if value not in _DETECTION_SOURCES:
                 raise ValueError(
-                    "detection_source must be 'auto', 'mapillary', 'sam3' or "
-                    f"'map_features' (for every class, or as a mapping from "
-                    f'class to one of them), got {value!r}.'
+                    "detection_source must be 'auto', 'mapillary', 'sam3', "
+                    "'sam3_tiles' or 'map_features' (for every class, or as a "
+                    f'mapping from class to one of them), got {value!r}.'
                 )
         if localization_method not in _LOCALIZATION_METHODS:
             raise ValueError(
@@ -969,6 +1021,21 @@ class MapillaryFeatureExtractor:
         self.geometry = geometry
         self.fusion_range_m = float(o['fusion_range_m'])
         self.cell_m = o['cell_m']
+        aerial = o['aerial']
+        if not (
+            aerial is None
+            or isinstance(aerial, AerialEvidence)
+            or (
+                isinstance(aerial, Mapping)
+                and all(isinstance(v, AerialEvidence) for v in aerial.values())
+            )
+        ):
+            raise TypeError(
+                'aerial must be an AerialEvidence or a mapping of class names to '
+                f'AerialEvidence, got {type(aerial).__name__}.'
+            )
+        self.aerial = aerial
+        self.strong_views = o['strong_views']
         self.occupancy_threshold = float(o['occupancy_threshold'])
         self.structure_range_m = float(o['structure_range_m'])
         self.min_gap_m = float(o['min_gap_m'])
@@ -1028,6 +1095,15 @@ class MapillaryFeatureExtractor:
         self.sam3_mask_threshold = o['sam3_mask_threshold']
         self.sam3_image_size = str(o['sam3_image_size'])
         self.sam3_batch_size = o['sam3_batch_size']
+        self.sam3_tile_px = int(o['sam3_tile_px'])
+        self.sam3_tile_overlap = float(o['sam3_tile_overlap'])
+        self.sam3_tile_elevation_deg = tuple(o['sam3_tile_elevation_deg'])
+        self.sam3_tile_spacing_m = float(o['sam3_tile_spacing_m'])
+        self.keep_full_resolution = bool(o['keep_full_resolution'])
+        # Per class detected on tiles: the frames that were looked at, and
+        # the range from which their tiles show the ground.
+        self._examined: dict[str, set[str]] = {}
+        self._clear_from: dict[str, float] = {}
         self.load_in_4bit = o['load_in_4bit']
         self.device = o['device']
         self.max_workers = max_workers
@@ -1052,7 +1128,9 @@ class MapillaryFeatureExtractor:
             features (static point objects such as poles and hydrants).
         """
         source = self._source_of
-        asked = [cls for cls in self.classes if source(cls) != 'sam3']
+        asked = [
+            cls for cls in self.classes if source(cls) not in ('sam3', 'sam3_tiles')
+        ]
         resolved, unresolved = resolve_classes(asked, self.label_mapper)
         sam3 = [cls for cls in self.classes if source(cls) == 'sam3']
         map_features: dict[str, tuple[str, ...]] = {}
@@ -1087,6 +1165,10 @@ class MapillaryFeatureExtractor:
         sam3 += [cls for cls in unresolved if source(cls) == 'auto']
         sam3 = [cls for cls in self.classes if cls in sam3]  # in the order asked
         return resolved, sam3, map_features
+
+    def _tiled_classes(self) -> list[str]:
+        """Classes detected on full-resolution tiles (``'sam3_tiles'``)."""
+        return [cls for cls in self.classes if self._source_of(cls) == 'sam3_tiles']
 
     def _source_of(self, cls: str) -> str:
         """Where one class's sightings come from (``detection_source``)."""
@@ -1197,7 +1279,11 @@ class MapillaryFeatureExtractor:
         region = self._resolve_region(source)
         bbox = region if isinstance(region, BoundingBox) else region.get_bounding_box()
         mapillary_classes, sam3_classes, map_feature_classes = self._plan_classes()
-        if not mapillary_classes and not sam3_classes and not map_feature_classes:
+        tiled_classes = self._tiled_classes()
+        self._examined, self._clear_from = {}, {}
+        if not (
+            mapillary_classes or sam3_classes or map_feature_classes or tiled_classes
+        ):
             logger.warning('Nothing to detect after class resolution.')
             return existing or PhysicalAssetCollection()
         map_assets = (
@@ -1205,7 +1291,7 @@ class MapillaryFeatureExtractor:
             if map_feature_classes
             else []
         )
-        if not mapillary_classes and not sam3_classes:
+        if not mapillary_classes and not sam3_classes and not tiled_classes:
             return self._finish(existing, map_assets)
 
         # 1. Cheap pass: the coverage tiles list every image with its position,
@@ -1247,7 +1333,24 @@ class MapillaryFeatureExtractor:
             )
             return self._finish(existing, map_assets)
 
-        # 2. Thin along each sequence before paying for per-image metadata:
+        # 2. Leave out second uploads of the same photo (same instant, same
+        #    spot, another sequence): they would vote twice. Then thin along
+        #    each sequence before paying for per-image metadata.
+        unique: dict[tuple[Any, int, int], Any] = {}
+        for image, pose in inside:
+            taken = image.properties.get('capture_time_ms')
+            key = (
+                (taken, round(pose[0] * 1e7), round(pose[1] * 1e7))
+                if taken is not None
+                else (str(image.id), 0, 0)
+            )
+            unique.setdefault(key, (image, pose))
+        if len(unique) < len(inside):
+            logger.info(
+                f'{len(inside) - len(unique)} of {len(inside)} images are second '
+                'uploads of a photo already listed and are left out.'
+            )
+            inside = list(unique.values())
         keep = thin_frames(
             [
                 (
@@ -1279,6 +1382,7 @@ class MapillaryFeatureExtractor:
         ids = sorted(keep)
         observations: dict[str, list[Observation]] = defaultdict(list)
         sam3_frames: list[dict[str, Any]] = []
+        tiled_frames: list[dict[str, Any]] = []
         camera_frames: list[CameraFrame] = []  # every frame, for negative evidence
         n_frames = 0
         batches = range(0, len(ids), self.frame_batch_size)
@@ -1308,6 +1412,8 @@ class MapillaryFeatureExtractor:
                 frame['detections'] = None
             if sam3_classes:
                 sam3_frames.extend(frames)
+            if tiled_classes:
+                tiled_frames.extend(frames)
         if not n_frames:
             logger.warning('No usable images (missing camera pose) in the region.')
             return self._finish(existing, map_assets)
@@ -1315,6 +1421,11 @@ class MapillaryFeatureExtractor:
         if sam3_classes:
             for cls, obs in self._sam3_observations(
                 sam3_frames, sam3_classes, self._outlined_classes(sam3_classes)
+            ).items():
+                observations[cls].extend(obs)
+        if tiled_classes:
+            for cls, obs in self._sam3_tile_observations(
+                tiled_frames, tiled_classes
             ).items():
                 observations[cls].extend(obs)
 
@@ -1327,8 +1438,15 @@ class MapillaryFeatureExtractor:
             if not obs_list:
                 logger.info(f"No detections for class '{cls}'.")
                 continue
+            # Only the frames a class was looked for in can say it is absent.
+            examined = self._examined.get(cls)
             assets, counter = self._assets_for_class(
-                cls, obs_list, counter, camera_frames
+                cls,
+                obs_list,
+                counter,
+                camera_frames
+                if examined is None
+                else [f for f in camera_frames if f.image_id in examined],
             )
             for asset in assets:
                 collection.add(asset)
@@ -1461,13 +1579,17 @@ class MapillaryFeatureExtractor:
         self, frame: dict[str, Any], size: str | None = None
     ) -> Path | None:
         """Fetch a frame's thumbnail (default ``sam3_image_size``) into the cache."""
+        listed = size is None or str(size) == self.sam3_image_size
         size = self.sam3_image_size if size is None else str(size)
         target_dir = self.save_directory / 'images'
         target_dir.mkdir(parents=True, exist_ok=True)
         target = target_dir / f'{frame["id"]}_{size}.jpg'
         if target.is_file():
             return target
-        url = frame.get('thumb_url') or self.client.get_image_url(frame['id'], size)
+        # The address a frame was listed with is that of the default size.
+        url = (frame.get('thumb_url') if listed else None) or self.client.get_image_url(
+            frame['id'], size
+        )
         if not url:
             return None
         return target if self.client._download_image(url, target) else None
@@ -1535,6 +1657,153 @@ class MapillaryFeatureExtractor:
                             )
                             obs.extra['instance'] = k
                             result[cls].append(obs)
+        return result
+
+    def _tiles_of_frame(
+        self, frame: dict[str, Any], folder: Path
+    ) -> (
+        tuple[dict[str, Any], int, int, list[tuple[tuple[int, int, int], Path]]] | None
+    ):
+        """
+        Download a frame at full resolution and write its tiles to ``folder``.
+
+        Returns the frame, its width and height in pixels and every tile
+        with its file, or ``None`` when the frame could not be had. The
+        full-resolution file is removed again unless it was there before or
+        ``keep_full_resolution`` is set.
+        """
+        target = self.save_directory / 'images' / f'{frame["id"]}_original.jpg'
+        cached = target.is_file()
+        path = self._download_thumbnail(frame, size='original')
+        if path is None:
+            return None
+        try:
+            with warnings.catch_warnings(), Image.open(path) as image:
+                # A panorama as it was taken is larger than Pillow expects
+                # a photo to be.
+                warnings.simplefilter('ignore', Image.DecompressionBombWarning)
+                width, height = image.size
+                layout = tile_layout(
+                    width,
+                    height,
+                    bool(frame['is_pano']),
+                    self.sam3_tile_px,
+                    self.sam3_tile_overlap,
+                    self.sam3_tile_elevation_deg,
+                )
+                top = min(t[1] for t in layout)
+                bottom = max(t[1] + t[2] for t in layout)
+                rows = np.asarray(image.convert('RGB').crop((0, top, width, bottom)))
+        except OSError:
+            return None
+        finally:
+            if not cached and not self.keep_full_resolution:
+                path.unlink(missing_ok=True)
+        tiles = []
+        for tile in layout:
+            file = folder / f'{frame["id"]}_{tile[0]}_{tile[1]}.jpg'
+            Image.fromarray(cut_tile(rows, tile, top)).save(file, quality=95)
+            tiles.append((tile, file))
+        return frame, width, height, tiles
+
+    def _sam3_tile_observations(
+        self, frames: list[dict[str, Any]], classes: list[str]
+    ) -> dict[str, list[Observation]]:
+        """
+        Detect classes with the segmentation model on full-resolution tiles.
+
+        One frame per ``sam3_tile_spacing_m`` is downloaded as it was
+        taken, cut into tiles (see :mod:`~rapidtools.processing.street_tiles`)
+        and every tile is shown to the model. The masks of a frame's tiles
+        are joined into outlines on the whole frame. The frames looked at
+        are remembered per class, since only they can say that a spot is
+        empty.
+        """
+        keep = thin_frames(
+            [
+                (f['id'], f['lon'], f['lat'], f['captured_at'], f['sequence'])
+                for f in frames
+            ],
+            self.sam3_tile_spacing_m,
+        )
+        frames = [f for f in frames if f['id'] in keep]
+        logger.info(
+            f'{len(frames)} frames (one per {self.sam3_tile_spacing_m:g} m) are '
+            f'searched at full resolution for {", ".join(classes)}.'
+        )
+        model = self._load_sam3()
+        folder = self.save_directory / 'tiles'
+        folder.mkdir(parents=True, exist_ok=True)
+        result: dict[str, list[Observation]] = defaultdict(list)
+        examined: set[str] = set()
+        n_tiles = 0
+        chunk = max(1, 2 * self.max_workers)
+        starts = range(0, len(frames), chunk)
+        for start in tqdm(
+            starts, desc='Full-resolution frames', disable=len(starts) < 2
+        ):
+            raise_if_canceled(self.cancel_event, 'SAM 3 street-level detection')
+            with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+                cut = [
+                    c
+                    for c in pool.map(
+                        lambda f: self._tiles_of_frame(f, folder),
+                        frames[start : start + chunk],
+                    )
+                    if c is not None
+                ]
+            files = [file for _, _, _, tiles in cut for _, file in tiles]
+            n_tiles += len(files)
+            for cls in classes:
+                masks: list[Any] = []
+                scores: list[Any] = []
+                for at in range(0, len(files), self.sam3_batch_size):
+                    raise_if_canceled(self.cancel_event, 'SAM 3 street-level detection')
+                    batch = files[at : at + self.sam3_batch_size]
+                    output = model.run_inference(
+                        [str(p) for p in batch],
+                        prompt=self.sam3_prompts.get(cls, cls),
+                        threshold=self.sam3_threshold,
+                        mask_threshold=self.sam3_mask_threshold,
+                    )
+                    found = list(output.masks) if output and output.masks else []
+                    conf = (
+                        (getattr(output, 'raw_response', None) or {}).get('scores')
+                        if output
+                        else None
+                    ) or []
+                    for n in range(len(batch)):
+                        masks.append(found[n] if n < len(found) else None)
+                        scores.append(conf[n] if n < len(conf) else None)
+                at = 0
+                for frame, width, height, tiles in cut:
+                    layout = [tile for tile, _ in tiles]
+                    for outline, score in join_tile_masks(
+                        layout,
+                        masks[at : at + len(tiles)],
+                        scores[at : at + len(tiles)],
+                        width,
+                        height,
+                        bool(frame['is_pano']),
+                    ):
+                        result[cls].append(
+                            self._observation(frame, cls, outline, 'sam3', score)
+                        )
+                    at += len(tiles)
+            for file in files:
+                file.unlink(missing_ok=True)
+            examined.update(frame['id'] for frame, _, _, _ in cut)
+        near = ground_range_m(self.camera_height_m, self.sam3_tile_elevation_deg)
+        for cls in classes:
+            self._examined[cls] = examined
+            if any(f['is_pano'] for f in frames):
+                self._clear_from[cls] = near
+            result.setdefault(cls, [])
+        logger.info(
+            f'{n_tiles} tiles of {len(examined)} frames searched; '
+            + ', '.join(f'{len(result[c])} outlines of {c}' for c in classes)
+            + '.'
+        )
         return result
 
     @staticmethod
@@ -1667,11 +1936,14 @@ class MapillaryFeatureExtractor:
         confidences = [o.confidence for o in members if o.confidence is not None]
         dates = sorted(o.captured_at for o in members if o.captured_at)
         ranges = [o.range_m for o in members if o.range_m is not None]
+        labels = Counter(o.label for o in members).most_common(1)
+        sources = Counter(o.source for o in members).most_common(1)
         attributes: dict[str, Any] = {
             'asset_type': self.asset_type or _slug(cls),
             'class': cls,
-            'label': Counter(o.label for o in members).most_common(1)[0][0],
-            'source': Counter(o.source for o in members).most_common(1)[0][0],
+            # An object only an overhead image shows has no sightings:
+            'label': labels[0][0] if labels else None,
+            'source': sources[0][0] if sources else 'aerial',
             'n_observations': len(members),
             'sequence_ids': sorted({o.sequence_id for o in members if o.sequence_id}),
             'observations': [o.to_dict() for o in members],
@@ -1696,26 +1968,47 @@ class MapillaryFeatureExtractor:
         surface = bool(labels) and all(
             v.startswith(('construction--', 'nature--')) for v in labels
         )
-        cell = self.cell_m or min(0.5, max(0.1, self.min_object_width_m / 4.0))
+        # Classes that lie on the ground are read as plans seen aslant.
+        named, _ = resolve_classes([cls], self.label_mapper)
+        ground = {v for v in labels if v != cls} or set(named.get(cls) or ())
+        flat = bool(ground) and all(
+            v.startswith(('construction--flat--', 'marking--')) for v in ground
+        )
         objects, counts, unproject = fuse_observations(
             obs_list,
             camera_frames,
             camera_height_m=self.camera_height_m,
             min_range_m=self.min_range_m,
             max_range_m=self.fusion_range_m,
-            cell_m=cell,
+            cell_m=self.cell_m,
             occupancy_threshold=self.occupancy_threshold,
             min_views=max(2, self.min_observations),
             min_object_width_m=self.min_object_width_m,
-            split_instances=not surface,
+            split_instances=not (surface or flat),
+            strong_views=self.strong_views,
+            flat=flat,
             bearing_sigma_deg=self.bearing_sigma_deg,
+            aerial=self._aerial_for(cls),
+            clear_from_m=self._clear_from.get(cls),
         )
+        if 'aerial_detections' in counts:
+            logger.info(
+                f"'{cls}': {counts['aerial_detections']} overhead detections; "
+                f'{counts.get("from_both", 0)} objects seen from both, '
+                f'{counts.get("from_street", 0)} from the street only, '
+                f'{counts.get("from_aerial", 0)} from above only.'
+            )
         logger.info(
             f"'{cls}': {counts.get('scans', 0)} sightings fused over "
-            f'{counts.get("frames", 0)} frames; {counts.get("blobs", 0)} occupied '
+            f'{counts.get("frames", 0)} frames on '
+            f'{counts.get("cell_mm", 0) / 1000:g} m cells (objects under '
+            f'{counts.get("min_width_mm", 0) / 1000:g} m dropped); '
+            f'{counts.get("blobs", 0)} occupied '
             f'blobs, {counts.get("split", 0)} split where frames saw several '
             f'outlines, {counts.get("fragment", 0)} too small dropped, '
             f'{counts.get("few_views", 0)} seen in too few frames dropped, '
+            f'{counts.get("strongly_seen", 0)} kept on the agreement of many '
+            f'frames against the vote, '
             f'{counts.get("merged_days", 0)} joined across survey days -> '
             f'{counts["objects"]} objects.'
         )
@@ -1732,8 +2025,18 @@ class MapillaryFeatureExtractor:
                 PhysicalAsset(id=asset_id, geometry=geometry, attributes=attributes)
             )
         if self.reid and len(assets) > 1:
-            assets = self._merge_by_appearance(assets)
+            # Appearance needs street crops: objects only seen from above stay.
+            seen = [a for a in assets if a.attributes.get('observations')]
+            unseen = [a for a in assets if not a.attributes.get('observations')]
+            if len(seen) > 1:
+                assets = self._merge_by_appearance(seen) + unseen
         return assets, counter
+
+    def _aerial_for(self, cls: str) -> AerialEvidence | None:
+        """The overhead evidence for one class, if any was given."""
+        if isinstance(self.aerial, Mapping):
+            return self.aerial.get(cls)
+        return self.aerial
 
     def _assets_from_points(
         self,
@@ -1986,7 +2289,7 @@ class MapillaryFeatureExtractor:
             max_merge_m=self.max_merge_m or 1.5 * self.cluster_radius_m,
             track_gap_frames=self.track_gap_frames,
             min_path_distance_m=self.min_path_distance_m,
-            min_object_width_m=self.min_object_width_m,
+            min_object_width_m=self.min_object_width_m or 1.0,
             object_height_m=self.object_height_m,
             object_size_m=self.object_size_m,
             merge_pieces_of_neighbors=self.merge_pieces_of_neighbors,

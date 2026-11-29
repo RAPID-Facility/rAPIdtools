@@ -856,7 +856,11 @@ def thin_frames(
 
     Args:
         frames: ``(image_id, lon, lat, captured_at, sequence_id)`` tuples.
-            Frames are ordered by ``captured_at`` within a sequence.
+            Frames are ordered by ``captured_at`` within a sequence. Where
+            the times do not tell the frames of a sequence apart (a listing
+            that only has the capture day), their order along the route is
+            unknown, and a frame is kept when no frame kept before it lies
+            within ``spacing_m``.
         spacing_m: Minimum distance between kept frames; ``0`` keeps all.
 
     Returns:
@@ -876,11 +880,26 @@ def thin_frames(
     keep: set[str] = set()
     for seq in by_sequence.values():
         seq.sort(key=lambda f: (f[3] or '', f[0]))
-        last = None
+        if len({f[3] for f in seq}) == len(seq):
+            last = None
+            for image_id, lon, lat, _, _ in seq:
+                if last is None or haversine_m(last[0], last[1], lon, lat) >= spacing_m:
+                    keep.add(image_id)
+                    last = (lon, lat)
+            continue
+        project, _ = local_projection(seq[0][1], seq[0][2])
+        kept: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
         for image_id, lon, lat, _, _ in seq:
-            if last is None or haversine_m(last[0], last[1], lon, lat) >= spacing_m:
+            x, y = project(lon, lat)
+            gx, gy = int(math.floor(x / spacing_m)), int(math.floor(y / spacing_m))
+            if all(
+                math.hypot(x - px, y - py) >= spacing_m
+                for dx in (-1, 0, 1)
+                for dy in (-1, 0, 1)
+                for px, py in kept.get((gx + dx, gy + dy), ())
+            ):
                 keep.add(image_id)
-                last = (lon, lat)
+                kept[(gx, gy)].append((x, y))
     return keep
 
 

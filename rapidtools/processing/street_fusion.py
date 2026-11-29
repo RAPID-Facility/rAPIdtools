@@ -36,7 +36,7 @@
 #
 #
 # Last updated:
-# 11-12-2026
+# 11-28-2026
 
 """
 From sightings to objects by occupancy fusion.
@@ -62,14 +62,51 @@ association rules to tune per class:
   vehicle drove through are free by construction.
 - A far sighting has a long, uncertain band and a low weight; it cannot
   create an object by itself and cannot move one placed from close up.
-- The same code handles a hydrant and a bus: only the cell size and the
-  range change.
+- The same code handles a hydrant and a bus: only the cell size changes,
+  and it is taken from the size of the outlines themselves.
+
+The vote rests on frames that show nothing: for a class the detector
+outlines in nearly every frame, they tell a parked car from a passing one.
+For anything else their silence is weaker than it looks. A hydrant behind a
+bush is seen from one side only, a car in a carport is hidden from half the
+street, and a detector may skip a hydrant in plain view for a whole
+sequence. So for classes with narrow outlines (under a meter: hydrants,
+poles), an object the vote turns down is still kept when ``strong_views``
+or more frames outlined the same cells from :data:`MIN_SEEN_SECTORS` or
+more directions (the horizon is cut into :data:`N_SECTORS`): their lines of
+sight cross at a point and fix the place without anyone's silence. Every
+object carries its ``vote_share``, so the two kinds can be told apart. Wide
+classes are left to the vote: the lines of sight to cars parked in a row
+cross in many places where there is nothing.
 
 Where frames keep seeing several outlines on one blob (two cars parked door
 to door), the blob is split along the outlines of the closest frame that
 separates them. Each object is then placed by intersecting the center
 bearings of its sightings, and its footprint is the part of the blob that
-lies inside the outlines of most of them (a plan-view visual hull).
+lies inside the outlines of most of them (a plan-view visual hull). When
+the sightings surround enough of the object (bearings spread by 60 degrees
+or more), the position is refined to the center of the ellipse that the
+left and right edges of the outlines are tangent to: the middle of an
+outline points at the middle of what a frame sees, which for a car seen
+from beside is nearer its close end, while the edges are tangents of the
+object wherever the frame stands.
+
+The same edges give the object its footprint. The cells most frames agree
+on say where an object is, not how large: they reach past a parked car at
+each end and more across it. A box is fitted that every edge line touches
+from its own side, which measures the object's length, width and heading
+(``heading_deg``). Objects seen from too few directions for that, and
+classes outlined as one surface, keep the outline of their cells.
+
+An overhead image of the same area can join in as one more source
+(``aerial``, see :mod:`~rapidtools.processing.aerial_evidence`). Where it
+has something to say, its log-odds are added to the street frames' share
+of votes; where it does not (outside its coverage, under tree crowns), the
+street frames decide alone, exactly as without it. Separate outlines in
+the image split a blob the street frames see as one (two cars door to door
+seen end-on), the image's outline becomes the footprint, and objects only
+the image shows (a car behind a house) are kept where no street frame saw
+the spot empty.
 
 All geometry runs in a local meter frame from
 :func:`~rapidtools.processing.street_localization.local_projection`.
@@ -92,11 +129,14 @@ from typing import Any
 
 import numpy as np
 from scipy import ndimage
+from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
-from shapely.geometry import MultiPoint, Point, Polygon
+from shapely.geometry import MultiPoint, MultiPolygon, Point, Polygon
+from shapely.ops import unary_union
 
 from rapidtools.core import Observation
 
+from .aerial_evidence import AerialEvidence, LocalAerialEvidence
 from .street_localization import local_projection, pixel_bearing, rotation_matrix
 
 logger = logging.getLogger(__name__)
@@ -113,6 +153,34 @@ WEIGHT_RANGE_M = 10.0
 _CORE_FRACTION = 0.6
 #: Bearings must spread at least this much for an intersection to be used.
 MIN_PARALLAX_DEG = 10.0
+#: Votes, in close frames, added to each side of a cell's street tally before
+#: it is turned into log-odds next to an overhead image: a cell seen once from
+#: far away is not taken as certain.
+_STREET_PRIOR = 1.0
+#: Share of an overhead outline that must lie in a blob for it to count there.
+_AERIAL_SHARE = 0.5
+#: Viewing directions in which the sightings of a cell are told apart.
+N_SECTORS = 16
+#: Directions a cell must have been outlined from for the sightings to fix its
+#: place by themselves (see ``strong_views``).
+MIN_SEEN_SECTORS = 3
+#: Bearings of such an object's sightings must spread at least this much.
+_STRONG_PARALLAX_DEG = 30.0
+#: Bearings must spread at least this much for an object to be placed by the
+#: ellipse its outlines' edges are tangent to.
+_ELLIPSE_PARALLAX_DEG = 60.0
+#: How square the corners of an object's plan outline are taken to be when a
+#: box is fitted to the edges of its sightings: 2 is an ellipse, 1 a
+#: rectangle with sharp corners. With 1.6 the boxes of parked cars came out
+#: neither longer nor wider than their outlines in a drone orthomosaic.
+_CORNER_POWER = 1.6
+#: Widest gap, in meters, closed between patches of a surface on the ground
+#: before they are told apart: a car standing on a driveway hides a strip
+#: of it about this wide.
+_GROUND_GAP_M = 2.0
+#: Share of the frames outlining a ground surface's best cells that must
+#: outline a cell for it to belong to the footprint.
+_GROUND_VIEWS = 0.3
 
 Project = Callable[[float, float], tuple[float, float]]
 Unproject = Callable[[float, float], tuple[float, float]]
@@ -165,12 +233,29 @@ class FusedObject:
         area_m2: Area of the footprint.
         length_m: Long side of the footprint's bounding rectangle.
         width_m: Short side of the footprint's bounding rectangle.
+        heading_deg: Direction of the long side in degrees clockwise from
+            north (0 to 180), when the footprint is the box fitted to the
+            edges of the sightings; ``None`` when it is the outline of the
+            object's cells or of the overhead image.
         parallax_deg: Largest spread among the sightings' bearings.
-        days: Survey days the object was seen on.
-        localization: ``'triangulated'`` (bearings intersected) or
-            ``'fused'`` (center of the occupied cells).
+        days: Survey days the object was seen on (none for an object only
+            the overhead image shows).
+        localization: ``'triangulated'`` (bearings intersected), ``'fused'``
+            (center of the occupied cells) or ``'aerial'`` (center of the
+            overhead outline).
         rms_m: Root-mean-square distance between the position and the
             sightings' bearing lines, when triangulated.
+        sources: With an overhead image, what showed the object:
+            ``'both'``, ``'street'`` or ``'aerial'``; ``None`` without one.
+        aerial_offset_m: Distance between the triangulated position and the
+            center of the overhead outline, when both exist.
+        vote_share: Largest share of "occupied" among the range-weighted
+            votes of the street frames on the object's cells: near 1 when
+            every frame in range outlined it, under the fusion's
+            ``occupancy_threshold`` for an object kept because many frames
+            agree on it although most in range show nothing (hidden from
+            part of the street, or often missed by the detector). ``None``
+            for an object only the overhead image shows.
     """
 
     x: float
@@ -185,6 +270,10 @@ class FusedObject:
     days: list[str] = field(default_factory=list)
     localization: str = 'triangulated'
     rms_m: float | None = None
+    sources: str | None = None
+    aerial_offset_m: float | None = None
+    vote_share: float | None = None
+    heading_deg: float | None = None
 
     @property
     def n_images(self) -> int:
@@ -218,6 +307,19 @@ class _Grid:
         self.occ = np.zeros((ny, nx), np.float32)
         self.free = np.zeros((ny, nx), np.float32)
         self.views = np.zeros((ny, nx), np.uint16)
+        # Viewing directions the cell was outlined from, one bit per sector.
+        self.seen = np.zeros((ny, nx), np.uint16)
+        # Overhead evidence, when there is any: log-odds per cell, the outline
+        # each cell lies in (0 for none) and the number of cells per outline.
+        self.aerial_lo: np.ndarray | None = None
+        self.aerial_id: np.ndarray | None = None
+        self.aerial_cells: np.ndarray | None = None
+
+    def set_aerial(self, log_odds: np.ndarray, outline: np.ndarray) -> None:
+        """Attach overhead evidence laid on this grid's cells."""
+        self.aerial_lo = log_odds
+        self.aerial_id = outline
+        self.aerial_cells = np.bincount(outline.ravel())
 
     def xy(self, flat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Center coordinates of cells given by their flat indices."""
@@ -339,6 +441,7 @@ def set_range_bands(
     elevation_sigma_deg: float = 0.75,
     range_sigma_fraction: float = 0.2,
     depth_factor: float = 0.5,
+    flat: bool = False,
 ) -> Scan:
     """
     Turn a scan's lower edge into an occupied range band per column.
@@ -368,6 +471,14 @@ def set_range_bands(
         range_sigma_fraction: One-sigma range error as a share of the range.
         depth_factor: Assumed depth of an object behind a visible face, as a
             share of the face's length.
+        flat: The outline is of something that lies on the ground (a
+            driveway, a marking). Its outline is then its plan seen aslant:
+            a column covers the ground from where its lower edge meets it
+            to where its upper edge does, and nothing about a depth has to
+            be assumed. Both ends are taken as read, without a margin: a
+            margin would widen the surface on every side, and the frames
+            that read an edge short and those that read it long settle it
+            between them.
 
     Returns:
         Scan: The same scan with ``lo``, ``hi`` and ``contact`` set.
@@ -399,6 +510,14 @@ def set_range_bands(
     if not seen.any():
         return scan
     d = math.radians(elevation_sigma_deg)
+    if flat:
+        far = np.minimum(over, 1.5 * max_range_m)
+        with np.errstate(invalid='ignore'):
+            lo = np.maximum(min_range_m, near)
+            hi = np.maximum(far, lo + 0.5)
+        scan.lo = np.where(seen, lo, np.nan)
+        scan.hi = np.where(seen, hi, np.nan)
+        return scan
     sigma = np.hypot(near * near * d / camera_height_m, range_sigma_fraction * near)
     with np.errstate(invalid='ignore'):
         jump = np.abs(np.diff(near))
@@ -428,14 +547,10 @@ def set_range_bands(
 
 
 # --------------------------------------------------------------- fusion
-def _fuse_frame(
-    grid: _Grid,
-    frame: _Frame,
-    min_range_m: float,
-    max_range_m: float,
-    layers: int = 3,
-) -> None:
-    """Add one frame's occupied and free votes to the grid."""
+def _columns(
+    frame: _Frame, max_range_m: float, layers: int = 3
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """A frame's occupied bands and the range each bearing column is free to."""
     lo = np.full((layers, N_BINS), np.inf, np.float32)
     hi = np.zeros((layers, N_BINS), np.float32)
     count = np.zeros(N_BINS, int)
@@ -463,31 +578,138 @@ def _fuse_frame(
         b = (np.arange(N_BINS) + 0.5) * BIN_DEG
         outside = np.abs((b - center + 180.0) % 360.0 - 180.0) > width / 2.0
         free_to[outside & ~has] = 0.0
+    return lo, hi, free_to
+
+
+def _window(
+    grid: _Grid, frame: _Frame, max_range_m: float
+) -> tuple[int, int, int, int] | None:
+    """Rows and columns of the grid within a frame's range, or ``None``."""
     c = grid.cell
     i0 = max(0, int((frame.x - max_range_m - grid.x0) / c))
     i1 = min(grid.nx, int((frame.x + max_range_m - grid.x0) / c) + 1)
     j0 = max(0, int((frame.y - max_range_m - grid.y0) / c))
     j1 = min(grid.ny, int((frame.y + max_range_m - grid.y0) / c) + 1)
     if i0 >= i1 or j0 >= j1:
-        return
-    dx = grid.x0 + (np.arange(i0, i1) + 0.5) * c - frame.x
-    dy = grid.y0 + (np.arange(j0, j1) + 0.5) * c - frame.y
-    gx, gy = np.meshgrid(dx, dy)
+        return None
+    return j0, j1, i0, i1
+
+
+def _polar(
+    grid: _Grid, frame: _Frame, jj: np.ndarray, ii: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Range and bearing column of cells (rows ``jj``, columns ``ii``) from a frame."""
+    gx = grid.x0 + (ii + 0.5) * grid.cell - frame.x
+    gy = grid.y0 + (jj + 0.5) * grid.cell - frame.y
     r = np.hypot(gx, gy).astype(np.float32)
     b = np.floor(np.degrees(np.arctan2(gx, gy)) / BIN_DEG).astype(int) % N_BINS
-    in_range = (r >= min_range_m) & (r <= max_range_m)
-    weight = (1.0 / (1.0 + (r / WEIGHT_RANGE_M) ** 2)).astype(np.float32)
+    return r, b
+
+
+def _in_bands(
+    r: np.ndarray,
+    b: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    min_range_m: float,
+    max_range_m: float,
+) -> np.ndarray:
+    """Cells that lie in one of the frame's occupied bands."""
     occupied = np.zeros(r.shape, bool)
-    for k in range(layers):
+    for k in range(len(lo)):
         occupied |= (r >= lo[k][b]) & (r <= hi[k][b])
-    occupied &= in_range
-    free = (r < free_to[b]) & in_range & ~occupied
-    window = (slice(j0, j1), slice(i0, i1))
-    grid.occ[window] += weight * occupied
-    grid.free[window] += weight * free
+    return occupied & (r >= min_range_m) & (r <= max_range_m)
+
+
+def _vote_seen(
+    grid: _Grid, frame: _Frame, min_range_m: float, max_range_m: float
+) -> None:
+    """Add a frame's occupied votes and note the direction each cell was seen from."""
+    window = _window(grid, frame, max_range_m)
+    if window is None or not frame.scans:
+        return
+    j0, j1, i0, i1 = window
+    lo, hi, _ = _columns(frame, max_range_m)
+    r, b = _polar(grid, frame, np.arange(j0, j1)[:, None], np.arange(i0, i1)[None, :])
+    jj, ii = np.nonzero(_in_bands(r, b, lo, hi, min_range_m, max_range_m))
+    if not len(jj):
+        return
+    r, b = r[jj, ii], b[jj, ii]
+    jj, ii = jj + j0, ii + i0
+    grid.occ[jj, ii] += 1.0 / (1.0 + (r / WEIGHT_RANGE_M) ** 2)
+    grid.views[jj, ii] += 1
+    grid.seen[jj, ii] |= np.left_shift(1, b * N_SECTORS // N_BINS).astype(np.uint16)
+
+
+def _vote_empty(
+    grid: _Grid,
+    frame: _Frame,
+    cells: np.ndarray,
+    min_range_m: float,
+    max_range_m: float,
+    clear_from_m: float = 0.0,
+) -> None:
+    """
+    Add a frame's free votes on the cells some source says are occupied.
+
+    Free votes only ever matter on those cells (``cells``), so the rest of
+    the grid is left alone. Cells nearer than ``clear_from_m`` get none: the
+    frame was not searched that close to the camera.
+    """
+    window = _window(grid, frame, max_range_m)
+    if window is None:
+        return
+    j0, j1, i0, i1 = window
+    jj, ii = np.nonzero(cells[j0:j1, i0:i1])
+    if not len(jj):
+        return
+    jj, ii = jj + j0, ii + i0
+    r, b = _polar(grid, frame, jj, ii)
+    lo, hi, free_to = _columns(frame, max_range_m)
+    free = (
+        (r < free_to[b])
+        & (r >= max(min_range_m, clear_from_m))
+        & (r <= max_range_m)
+        & ~_in_bands(r, b, lo, hi, min_range_m, max_range_m)
+    )
+    weight = 1.0 / (1.0 + (r / WEIGHT_RANGE_M) ** 2)
     # The survey vehicle itself stood here: nothing static can.
-    grid.free[window] += 5.0 * (r < min_range_m)
-    grid.views[window] += occupied
+    grid.free[jj, ii] += weight * free + 5.0 * (r < min_range_m)
+
+
+def _strongly_seen(grid: _Grid, strong_views: int, min_weight: float) -> np.ndarray:
+    """
+    Cells of objects the vote turned down but many frames agree on.
+
+    A frame that shows nothing where others outlined an object is a vote
+    against it, and for a class the detector outlines in nearly every frame
+    (vehicles) that is what tells a parked car from a passing one. It is
+    weaker evidence than it looks for anything else: a hydrant behind a
+    bush is seen from one side only, a car in a carport is hidden from half
+    the street, and a detector may skip a hydrant in plain view for a whole
+    sequence. Where ``strong_views`` or more frames outlined the same cells
+    from :data:`MIN_SEEN_SECTORS` or more directions, their lines of sight
+    cross there and fix the place without anyone's silence, so the object
+    is kept. Of each group of such cells, those are taken that at least
+    :data:`_CORE_FRACTION` as many frames outlined as its best cell. Where
+    they touch cells the vote accepted they are one object with them (the
+    vote may accept a few cells of a hydrant, too few to pass for one).
+    """
+    strong = (grid.views >= strong_views) & (grid.occ >= min_weight)
+    jj, ii = np.nonzero(strong)
+    if not len(jj):
+        return strong
+    bits = grid.seen[jj, ii]
+    sectors = np.zeros(len(bits), np.uint8)
+    for k in range(N_SECTORS):
+        sectors += ((bits >> k) & 1).astype(np.uint8)
+    strong[jj, ii] = sectors >= MIN_SEEN_SECTORS
+    labels, n = ndimage.label(strong, structure=np.ones((3, 3)))
+    if not n:
+        return strong
+    peak = np.zeros(n + 1)
+    peak[1:] = ndimage.maximum(grid.views, labels, index=np.arange(1, n + 1))
+    return strong & (grid.views >= _CORE_FRACTION * peak[labels])
 
 
 def _band_cells(grid: _Grid, frame: _Frame, scan: Scan) -> np.ndarray:
@@ -509,12 +731,29 @@ def _band_cells(grid: _Grid, frame: _Frame, scan: Scan) -> np.ndarray:
     return np.unique(np.concatenate(found))
 
 
+def _aerial_seeds(grid: _Grid, cells: np.ndarray) -> list[np.ndarray]:
+    """
+    The overhead outlines that lie on a blob, as positions in ``cells``.
+
+    An outline counts when at least half of its cells are in the blob.
+    """
+    if grid.aerial_id is None or grid.aerial_cells is None:
+        return []
+    ids = grid.aerial_id.ravel()[cells]
+    seeds = []
+    for outline in np.unique(ids[ids > 0]):
+        inside = np.flatnonzero(ids == outline)
+        if len(inside) >= _AERIAL_SHARE * grid.aerial_cells[outline]:
+            seeds.append(inside)
+    return seeds
+
+
 def _split_instances(
     grid: _Grid,
     frames: dict[str, _Frame],
     cells: np.ndarray,
     members: list[tuple[str, Scan, np.ndarray]],
-) -> list[tuple[np.ndarray, list[tuple[str, Scan, np.ndarray]]]]:
+) -> tuple[list[tuple[np.ndarray, list[tuple[str, Scan, np.ndarray]]]], bool]:
     """
     Split a blob where frames keep seeing several outlines on it.
 
@@ -523,6 +762,15 @@ def _split_instances(
     most). The closest frame showing exactly that many seeds the parts;
     every other such frame adds its outlines to the parts they overlap most,
     one outline per part, and each cell goes to the part with most votes.
+
+    When an overhead image puts at least as many separate outlines on the
+    blob (and at least two), those outlines seed the parts instead: seen
+    from above, two cars door to door do not hide each other. A part the
+    overhead image shows is kept even if no street sighting falls on it.
+
+    Returns the parts with their sightings, and whether the overhead
+    outlines made the split (the street bearings then aim at the joint
+    outline, not at any one part).
     """
     xs, ys = grid.xy(cells)
     cx, cy = float(xs.mean()), float(ys.mean())
@@ -533,45 +781,59 @@ def _split_instances(
         iid: math.hypot(frames[iid].x - cx, frames[iid].y - cy) for iid in per_frame
     }
     weights = {iid: 1.0 / (1.0 + (ranges[iid] / WEIGHT_RANGE_M) ** 2) for iid in ranges}
-    counts = np.array([len(v) for v in per_frame.values()])
-    w = np.array([weights[iid] for iid in per_frame])
-    order = np.argsort(counts)
-    cum = np.cumsum(w[order])
-    k = int(counts[order][np.searchsorted(cum, 0.5 * cum[-1])])
-    if k < 2:
-        return [(cells, members)]
+    k = 0
+    if per_frame:
+        counts = np.array([len(v) for v in per_frame.values()])
+        w = np.array([weights[iid] for iid in per_frame])
+        order = np.argsort(counts)
+        cum = np.cumsum(w[order])
+        k = int(counts[order][np.searchsorted(cum, 0.5 * cum[-1])])
+    seeds = _aerial_seeds(grid, cells)
     position = {int(c): n for n, c in enumerate(cells)}
-    votes = np.zeros((k, len(cells)), np.float32)
-    exact = sorted(
-        (iid for iid, v in per_frame.items() if len(v) == k),
-        key=lambda iid: ranges[iid],
-    )
-    for n_frame, iid in enumerate(exact):
-        sets = [
-            np.fromiter((position[int(c)] for c in m[2]), int, len(m[2]))
-            for m in per_frame[iid]
-        ]
-        if n_frame == 0:
-            labels = list(range(k))
-        else:
-            affinity = np.array(
-                [[votes[p][s].sum() / max(1, len(s)) for p in range(k)] for s in sets]
-            )
-            labels = [-1] * k
-            for _ in range(k):
-                a, b = np.unravel_index(int(np.argmax(affinity)), affinity.shape)
-                labels[a] = int(b)
-                affinity[a, :] = -1.0
-                affinity[:, b] = -1.0
-        owners = np.zeros(len(cells), int)
-        for s in sets:
-            owners[s] += 1
-        for s, label in zip(sets, labels, strict=True):
-            votes[label][s[owners[s] == 1]] += weights[iid]
-    part = votes.argmax(axis=0)
-    unlabeled = votes.max(axis=0) <= 0
+    if len(seeds) >= 2 and len(seeds) >= k:
+        k = len(seeds)
+        part = np.full(len(cells), -1)
+        for label, seed in enumerate(seeds):
+            part[seed] = label
+        unlabeled = part < 0
+    elif k >= 2:
+        votes = np.zeros((k, len(cells)), np.float32)
+        exact = sorted(
+            (iid for iid, v in per_frame.items() if len(v) == k),
+            key=lambda iid: ranges[iid],
+        )
+        for n_frame, iid in enumerate(exact):
+            sets = [
+                np.fromiter((position[int(c)] for c in m[2]), int, len(m[2]))
+                for m in per_frame[iid]
+            ]
+            if n_frame == 0:
+                labels = list(range(k))
+            else:
+                affinity = np.array(
+                    [
+                        [votes[p][s].sum() / max(1, len(s)) for p in range(k)]
+                        for s in sets
+                    ]
+                )
+                labels = [-1] * k
+                for _ in range(k):
+                    a, b = np.unravel_index(int(np.argmax(affinity)), affinity.shape)
+                    labels[a] = int(b)
+                    affinity[a, :] = -1.0
+                    affinity[:, b] = -1.0
+            owners = np.zeros(len(cells), int)
+            for s in sets:
+                owners[s] += 1
+            for s, label in zip(sets, labels, strict=True):
+                votes[label][s[owners[s] == 1]] += weights[iid]
+        part = votes.argmax(axis=0)
+        unlabeled = votes.max(axis=0) <= 0
+        seeds = []
+    else:
+        return [(cells, members)], False
     if unlabeled.all():
-        return [(cells, members)]
+        return [(cells, members)], False
     if unlabeled.any():
         pts = np.c_[xs, ys]
         _, nearest = cKDTree(pts[~unlabeled]).query(pts[unlabeled])
@@ -585,9 +847,11 @@ def _split_instances(
     out = []
     for label in range(k):
         sel = cells[part == label]
-        if len(sel) and assigned[label]:
+        if len(sel) and (assigned[label] or seeds):
             out.append((sel, assigned[label]))
-    return out or [(cells, members)]
+    if not out:
+        return [(cells, members)], False
+    return out, bool(seeds) and len(out) > 1
 
 
 def _intersect(
@@ -633,6 +897,170 @@ def _intersect(
     return p, cov, parallax, rms
 
 
+def _tangent_ellipse(
+    cams: np.ndarray,
+    left_deg: np.ndarray,
+    right_deg: np.ndarray,
+    start: np.ndarray,
+    sigma_deg: float,
+) -> np.ndarray | None:
+    """
+    Center of the ellipse the outlines' left and right edges are tangent to.
+
+    The middle of an outline points at the middle of what the frame sees of
+    an object, not at the object's center: from beside a parked car the near
+    end fills more of the view than the far end, and the center bearings of
+    the frames before and behind it cross behind the car. The two edges of
+    an outline are tangents of the object instead, wherever the frame
+    stands, and an ellipse touching all of them sits on the object. With the
+    center ``m`` and the shape ``S`` of the ellipse, a line with unit normal
+    ``n`` at distance ``d`` from the origin is a tangent when
+    ``(d - n.m)^2 = n'Sn``, which is linear in ``m`` and ``mm' - S``.
+
+    Returns ``None`` when the edges do not close an ellipse (too few views,
+    all from one side, an object narrower than the bearing noise).
+    """
+    fitted = _ellipse_fit(cams, left_deg, right_deg, start, sigma_deg)
+    return None if fitted is None else fitted[0]
+
+
+def _ellipse_fit(
+    cams: np.ndarray,
+    left_deg: np.ndarray,
+    right_deg: np.ndarray,
+    start: np.ndarray,
+    sigma_deg: float,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Center and shape matrix of :func:`_tangent_ellipse`, or ``None``."""
+    if len(cams) < 4:
+        return None
+    rel = np.r_[cams, cams] - start
+    az = np.radians(np.r_[left_deg, right_deg])
+    n = np.c_[np.cos(az), -np.sin(az)]
+    d = (n * rel).sum(axis=1)
+    system = np.c_[
+        n[:, 0] ** 2,
+        2.0 * n[:, 0] * n[:, 1],
+        n[:, 1] ** 2,
+        -2.0 * d * n[:, 0],
+        -2.0 * d * n[:, 1],
+    ]
+    rhs = -(d**2)
+    line_sigma = np.maximum(1.0, np.hypot(*rel.T)) * math.radians(sigma_deg)
+    w = np.ones(len(d))
+    half = 1.0
+    m = np.zeros(2)
+    shape = np.eye(2)
+    for _ in range(8):
+        # A residual is about twice the ellipse's half-width times the
+        # distance between the line and the tangent it should be.
+        scale = 2.0 * half * line_sigma
+        ww = w / scale
+        try:
+            solution = np.linalg.lstsq(system * ww[:, None], rhs * ww, rcond=None)[0]
+        except np.linalg.LinAlgError:
+            return None
+        m = solution[3:]
+        shape = np.outer(m, m) - np.array(
+            [[solution[0], solution[1]], [solution[1], solution[2]]]
+        )
+        half = max(0.3, math.sqrt(max(1e-6, float(np.trace(shape)) / 2.0)))
+        residual = np.abs(system @ solution - rhs) / (2.0 * half * line_sigma)
+        w = np.where(residual < 2.5, 1.0, 2.5 / np.maximum(residual, 1e-9))
+    low, high = np.linalg.eigvalsh(shape)
+    if not (low > 0.05**2 and high < 8.0**2):
+        return None
+    return np.asarray(start, float) + m, shape
+
+
+def _tangent_box(
+    cams: np.ndarray,
+    left_deg: np.ndarray,
+    right_deg: np.ndarray,
+    start: np.ndarray,
+    sigma_deg: float,
+) -> tuple[np.ndarray, float, float, float] | None:
+    """
+    The box an object's sightings fit in: center, heading and half sides.
+
+    The cells of a blob say where an object is, not how large: range bands
+    are generous, and the cells most frames agree on reach half a meter past
+    a parked car at each end and more than that across it. The edges of the
+    outlines measure the object itself. Each is a line the object touches
+    from one side, so with the center ``m``, the long axis ``e1`` and the
+    half sides ``a`` and ``b``, a line with unit normal ``n`` toward the
+    object, passing through the camera ``c``, satisfies
+    ``n.(m - c) = (|a n.e1|^q + |b n.e2|^q)^(1/q)``: the right-hand side is
+    how far the shape reaches against ``n`` (``q`` is
+    :data:`_CORNER_POWER`). The five unknowns are fitted to all edges at
+    once, starting from the ellipse of :func:`_tangent_ellipse`, with
+    outlines cut short by something in front weighted down.
+
+    Returns:
+        tuple | None: The center, the heading of the long side in degrees
+        clockwise from north (0 to 180), half the length and half the
+        width; ``None`` when the edges do not close a shape.
+    """
+    fitted = _ellipse_fit(cams, left_deg, right_deg, start, sigma_deg)
+    if fitted is None:
+        return None
+    center, shape = fitted
+    values, vectors = np.linalg.eigh(shape)
+    left, right = np.radians(left_deg), np.radians(right_deg)
+    # Unit normals of the edge lines, pointing at the object.
+    n = np.r_[np.c_[np.cos(left), -np.sin(left)], np.c_[-np.cos(right), np.sin(right)]]
+    c = np.r_[cams, cams]
+    sigma = np.maximum(1.0, np.hypot(*(c - center).T)) * math.radians(sigma_deg)
+    q = _CORNER_POWER
+
+    def residual(v: np.ndarray) -> np.ndarray:
+        e1 = np.array([math.cos(v[2]), math.sin(v[2])])
+        e2 = np.array([-e1[1], e1[0]])
+        reach = (np.abs(v[3] * (n @ e1)) ** q + np.abs(v[4] * (n @ e2)) ** q) ** (1 / q)
+        return (((v[:2] - c) * n).sum(axis=1) - reach) / sigma
+
+    angle = math.atan2(vectors[1, 1], vectors[0, 1])
+    sides = [math.sqrt(values[1]), math.sqrt(values[0])]
+    best = None
+    for turn in (
+        0.0,
+        math.pi / 4.0,
+    ):  # the ellipse of a near-square shape may lie askew
+        try:
+            fit = least_squares(
+                residual, [*center, angle + turn, *sides], loss='soft_l1', f_scale=1.5
+            )
+        except ValueError:
+            continue
+        if best is None or fit.cost < best.cost:
+            best = fit
+    if best is None:
+        return None
+    a, b, theta = abs(best.x[3]), abs(best.x[4]), float(best.x[2])
+    if b > a:
+        a, b, theta = b, a, theta + math.pi / 2.0
+    if not (0.05 < b and a < 8.0):
+        return None
+    heading = (90.0 - math.degrees(theta)) % 180.0
+    return best.x[:2].copy(), float(heading), float(a), float(b)
+
+
+def _box_outline(
+    center: np.ndarray, heading_deg: float, half_length: float, half_width: float
+) -> list[tuple[float, float]]:
+    """Corners of a box given by its center, heading and half sides."""
+    t = math.radians(heading_deg)
+    e1 = np.array([math.sin(t), math.cos(t)])
+    e2 = np.array([e1[1], -e1[0]])
+    return [
+        (float(q[0]), float(q[1]))
+        for q in (
+            center + sx * half_length * e1 + sy * half_width * e2
+            for sx, sy in ((1, 1), (1, -1), (-1, -1), (-1, 1))
+        )
+    ]
+
+
 def _hull_cells(
     grid: _Grid,
     frames: dict[str, _Frame],
@@ -670,9 +1098,20 @@ def _hull_cells(
 
 
 def _footprint(
-    grid: _Grid, cells: np.ndarray
+    grid: _Grid, cells: np.ndarray, convex: bool = True
 ) -> tuple[list[tuple[float, float]], float, float, float]:
-    """Convex outline of a set of cells with its area and side lengths."""
+    """
+    Outline of a set of cells with its area and side lengths.
+
+    Convex by default. Otherwise the outline follows the cells themselves
+    (gaps a cell wide closed, holes filled, the largest piece kept, steps
+    of the grid smoothed away), which keeps the bend of a driveway or the
+    notch a planter cuts into it.
+    """
+    if not convex:
+        shaped = _cell_outline(grid, cells)
+        if shaped is not None:
+            return shaped
     xs, ys = grid.xy(cells)
     half = grid.cell / 2.0
     corners = np.concatenate(
@@ -686,6 +1125,45 @@ def _footprint(
     b = float(np.hypot(*(rect[2] - rect[1])))
     outline = [(float(x), float(y)) for x, y in hull.exterior.coords[:-1]]
     return outline, float(hull.area), max(a, b), min(a, b)
+
+
+def _cell_outline(
+    grid: _Grid, cells: np.ndarray
+) -> tuple[list[tuple[float, float]], float, float, float] | None:
+    """The outline that follows a set of cells, or ``None`` if they give none."""
+    jj, ii = np.divmod(cells, grid.nx)
+    j0, i0 = int(jj.min()) - 2, int(ii.min()) - 2
+    mask = np.zeros((int(jj.max()) - j0 + 3, int(ii.max()) - i0 + 3), bool)
+    mask[jj - j0, ii - i0] = True
+    mask = ndimage.binary_fill_holes(ndimage.binary_closing(mask, np.ones((3, 3))))
+    labels, n = ndimage.label(mask)
+    if not n:
+        return None
+    if n > 1:
+        mask = labels == 1 + int(np.argmax(ndimage.sum(mask, labels, range(1, n + 1))))
+    rows, cols = np.nonzero(mask)
+    c = grid.cell
+    squares = [
+        Polygon(
+            [
+                (grid.x0 + (i + i0) * c, grid.y0 + (j + j0) * c),
+                (grid.x0 + (i + i0 + 1) * c, grid.y0 + (j + j0) * c),
+                (grid.x0 + (i + i0 + 1) * c, grid.y0 + (j + j0 + 1) * c),
+                (grid.x0 + (i + i0) * c, grid.y0 + (j + j0 + 1) * c),
+            ]
+        )
+        for j, i in zip(rows, cols, strict=True)
+    ]
+    shape = unary_union(squares).simplify(0.75 * c)
+    if isinstance(shape, MultiPolygon):
+        shape = max(shape.geoms, key=lambda g: g.area)
+    if not isinstance(shape, Polygon) or shape.is_empty:
+        return None
+    rect = np.asarray(shape.minimum_rotated_rectangle.exterior.coords)[:4]
+    a = float(np.hypot(*(rect[1] - rect[0])))
+    b = float(np.hypot(*(rect[2] - rect[1])))
+    outline = [(float(x), float(y)) for x, y in shape.exterior.coords[:-1]]
+    return outline, float(shape.area), max(a, b), min(a, b)
 
 
 def _extract(
@@ -705,22 +1183,64 @@ def _extract(
     min_parallax_deg: float,
     counts: dict[str, int],
     day: str | None,
+    strong_views: int = 0,
+    on_ground: bool = False,
 ) -> list[FusedObject]:
     """Blobs of occupied cells, split into instances and described."""
     total = grid.occ + grid.free
     with np.errstate(invalid='ignore', divide='ignore'):
         score = np.where(total > 0, grid.occ / total, 0.0)
-    mask = (
-        (score >= occupancy_threshold)
-        & (grid.views >= min_views)
-        & (grid.occ >= min_weight)
+    street = (grid.views >= min_views) & (grid.occ >= min_weight)
+    mask = (score >= occupancy_threshold) & street
+    aerial = grid.aerial_lo is not None and grid.aerial_id is not None
+    if aerial:
+        assert grid.aerial_lo is not None and grid.aerial_id is not None
+        hit = grid.aerial_id > 0
+        said = grid.aerial_lo != 0.0
+        # Where the overhead image says something, it and the street frames
+        # add up as independent log-odds. A cell the image shows needs no
+        # street views; elsewhere the street frames decide as before.
+        share = (grid.occ + _STREET_PRIOR) / (total + 2.0 * _STREET_PRIOR)
+        combined = np.log(share / (1.0 - share)) + grid.aerial_lo
+        cut = min(max(occupancy_threshold, 1e-6), 1.0 - 1e-6)
+        decided = (combined >= math.log(cut / (1.0 - cut))) & (street | hit)
+        mask = np.where(said, decided, mask)
+    strong = (
+        _strongly_seen(grid, strong_views, min_weight)
+        if strong_views
+        else np.zeros(mask.shape, bool)
     )
-    labels, n = ndimage.label(mask, structure=np.ones((3, 3)))
+    if aerial and strong.any():
+        # Where the overhead image could see and shows nothing, it has had
+        # its say in the vote above: the street frames do not overrule it.
+        strong &= ~(said & ~hit)
+    gaps = np.zeros(mask.shape, bool)
+    if on_ground:
+        # What stands on a surface cuts it into patches; the strip under it
+        # is part of the surface.
+        r = int(round(0.5 * _GROUND_GAP_M / grid.cell))
+        if r > 0:
+            yy, xx = np.ogrid[-r : r + 1, -r : r + 1]
+            disk = xx * xx + yy * yy <= r * r
+            gaps = ndimage.binary_closing(mask, structure=disk) & ~mask
+    labels, n = ndimage.label(mask | strong | gaps, structure=np.ones((3, 3)))
     if not n:
         return []
     counts['blobs'] += n
+    # Objects that owe their place to the agreement of their sightings alone:
+    strong_labels = set(np.unique(labels[strong]).tolist()) - set(
+        np.unique(labels[mask]).tolist()
+    )
     flat = labels.ravel()
     slices = ndimage.find_objects(labels)
+
+    def cells_of_label(label: int) -> np.ndarray:
+        """Flat indices of a blob's cells, in ascending order."""
+        sl = slices[label - 1]
+        assert sl is not None
+        jj, ii = np.nonzero(labels[sl] == label)
+        return (jj + sl[0].start) * grid.nx + (ii + sl[1].start)
+
     ids = list(frames)
     tree = cKDTree(np.array([[frames[i].x, frames[i].y] for i in ids]))
     cells_of: dict[tuple[str, int], np.ndarray] = {}
@@ -765,43 +1285,151 @@ def _extract(
         members_of[label].append(
             (iid, frames[iid].scans[n_scan], cells[flat[cells] == label])
         )
+    aerial_id = grid.aerial_id.ravel() if grid.aerial_id is not None else None
+    if aerial_id is not None:
+        # Blobs only the overhead image shows: no street sighting claims them.
+        for label in np.unique(flat[(aerial_id > 0) & (flat > 0)]):
+            members_of.setdefault(int(label), [])
+    # Fewest overhead cells for an outline to stand for the object.
+    min_aerial_cells = max(1.0, 0.25 * (min_object_width_m / grid.cell) ** 2)
     objects: list[FusedObject] = []
     for label, members in members_of.items():
-        cells = np.flatnonzero(flat == label)
-        parts = (
+        cells = cells_of_label(label)
+        parts, by_aerial = (
             _split_instances(grid, frames, cells, members)
             if split_instances
-            else [(cells, members)]
+            else ([(cells, members)], False)
         )
         counts['split'] += len(parts) - 1
         for part_cells, part_members in parts:
-            if len({iid for iid, _, _ in part_members}) < min_views:
+            above = (
+                part_cells[aerial_id[part_cells] > 0]
+                if aerial_id is not None
+                else part_cells[:0]
+            )
+            if len(above) >= min_aerial_cells:
+                outline, area, length, width = _footprint(grid, above)
+                if length < min_object_width_m:
+                    above = above[:0]  # a speck: the street frames decide
+            else:
+                above = above[:0]
+            seen_above = len(above) > 0
+            if not seen_above and len({iid for iid, _, _ in part_members}) < min_views:
                 counts['few_views'] += 1
                 continue
-            hull = _hull_cells(grid, frames, part_cells, part_members, hull_agreement)
-            outline, area, length, width = _footprint(grid, hull)
-            if length < min_object_width_m:
-                counts['fragment'] += 1
-                continue
-            xs, ys = grid.xy(hull)
-            w = grid.occ.ravel()[hull]
-            center = np.array([np.average(xs, weights=w), np.average(ys, weights=w)])
+            if seen_above:
+                # Seen from above, the outline is the footprint.
+                hull = above
+                xs, ys = grid.xy(hull)
+                center = np.array([xs.mean(), ys.mean()])
+            else:
+                if on_ground:
+                    # Past the far end of a surface a few frames still vote
+                    # "occupied" (each end is known to within an error, and
+                    # nothing looks behind it to say otherwise): its cells
+                    # are those most of its frames outline, and the strips
+                    # closed between them.
+                    seen = grid.views.ravel()[part_cells]
+                    closed = gaps.ravel()[part_cells]
+                    enough = (
+                        _GROUND_VIEWS * np.percentile(seen[~closed], 95)
+                        if not closed.all()
+                        else 0.0
+                    )
+                    hull = part_cells[closed | (seen >= enough)]
+                else:
+                    hull = _hull_cells(
+                        grid, frames, part_cells, part_members, hull_agreement
+                    )
+                outline, area, length, width = _footprint(grid, hull, not on_ground)
+                if length < min_object_width_m:
+                    counts['fragment'] += 1
+                    continue
+                xs, ys = grid.xy(hull)
+                w = grid.occ.ravel()[hull]
+                center = np.array(
+                    [np.average(xs, weights=w), np.average(ys, weights=w)]
+                )
             if core is not None and not (
                 core[0] <= center[0] < core[2] and core[1] <= center[1] < core[3]
             ):
                 continue
+            p, cov, parallax, rms = center, None, 0.0, None
+            box = None
             cams = np.array([[frames[i].x, frames[i].y] for i, _, _ in part_members])
-            bearings = np.array([s.center for _, s, _ in part_members])
-            p, cov, parallax, rms = _intersect(
-                cams, bearings, center, bearing_sigma_deg
+            if part_members:
+                bearings = np.array([s.center for _, s, _ in part_members])
+                p, cov, parallax, rms = _intersect(
+                    cams, bearings, center, bearing_sigma_deg
+                )
+                if cov is not None and parallax >= _ELLIPSE_PARALLAX_DEG:
+                    spread = np.array([s.width for _, s, _ in part_members]) / 2.0
+                    fitted = _tangent_ellipse(
+                        cams,
+                        bearings - spread,
+                        bearings + spread,
+                        p,
+                        bearing_sigma_deg,
+                    )
+                    if fitted is not None and math.hypot(*(fitted - p)) <= max(
+                        length, 2.0
+                    ):
+                        p = fitted
+                        counts['by_edges'] += 1
+                        if split_instances and not seen_above:
+                            box = _tangent_box(
+                                cams,
+                                bearings - spread,
+                                bearings + spread,
+                                p,
+                                bearing_sigma_deg,
+                            )
+                if label in strong_labels and parallax < _STRONG_PARALLAX_DEG:
+                    counts['no_parallax'] += 1
+                    continue
+                if parallax < min_parallax_deg:
+                    if not seen_above:
+                        # Seen along one line only (a vehicle driving ahead of
+                        # the survey car where a sequence ends): nothing fixes
+                        # its range.
+                        counts['no_parallax'] += 1
+                        continue
+                    p, cov, rms = center, None, None  # the image fixes it
+                if cov is not None and math.hypot(*(p - center)) > max(length, 2.0):
+                    p, cov, rms = center, None, None  # bearings disagree with the blob
+            heading = None
+            if (
+                box is not None
+                and cov is not None
+                and math.hypot(*(box[0] - p)) <= max(0.5 * width, 0.5)
+                and 2.0 * box[2] <= 1.5 * length + 1.0
+            ):
+                # The edges of the sightings measure the object; the cells
+                # most frames agree on reach past it (see _tangent_box).
+                p, heading = box[0], box[1]
+                outline = _box_outline(*box)
+                area = 4.0 * box[2] * box[3]
+                length, width = 2.0 * box[2], 2.0 * box[3]
+                counts['boxed'] += 1
+            offset = (
+                round(float(math.hypot(*(p - center))), 2)
+                if seen_above and cov is not None
+                else None
             )
-            if parallax < min_parallax_deg:
-                # Seen along one line only (a vehicle driving ahead of the
-                # survey car where a sequence ends): nothing fixes its range.
-                counts['no_parallax'] += 1
-                continue
-            if cov is not None and math.hypot(*(p - center)) > max(length, 2.0):
-                p, cov, rms = center, None, None  # bearings disagree with the blob
+            if offset is not None and (
+                by_aerial or not Polygon(outline).contains(Point(*p))
+            ):
+                # The street frames saw this object and a neighbor as one, so
+                # their bearings aim between the two: place it from above.
+                p, cov, rms = center, None, None
+            best_share = float(score.ravel()[hull].max()) if part_members else None
+            if label in strong_labels:
+                counts['strongly_seen'] += 1
+            sources = None
+            if aerial:
+                sources = (
+                    ('both' if part_members else 'aerial') if seen_above else 'street'
+                )
             sightings = []
             for (_, scan, _), cam in zip(part_members, cams, strict=True):
                 obs = observations[scan.index]
@@ -820,9 +1448,17 @@ def _extract(
                     length_m=length,
                     width_m=width,
                     parallax_deg=parallax,
-                    days=[day] if day else [],
-                    localization='triangulated' if cov is not None else 'fused',
+                    days=[day] if day and part_members else [],
+                    localization=(
+                        'triangulated'
+                        if cov is not None
+                        else ('aerial' if seen_above else 'fused')
+                    ),
                     rms_m=rms,
+                    sources=sources,
+                    aerial_offset_m=offset,
+                    vote_share=best_share,
+                    heading_deg=heading,
                 )
             )
     return objects
@@ -865,6 +1501,11 @@ def _merge_days(objects: list[FusedObject]) -> list[FusedObject]:
             if i != best:
                 keep.members.extend(objects[i].members)
                 keep.days = sorted(set(keep.days) | set(objects[i].days))
+        kinds = {objects[i].sources for i in members}
+        if 'both' in kinds or {'street', 'aerial'} <= kinds:
+            keep.sources = 'both'
+        shares = [v for i in members if (v := objects[i].vote_share) is not None]
+        keep.vote_share = max(shares) if shares else None
         merged.append(keep)
     return merged
 
@@ -881,6 +1522,27 @@ def _group_days(objects: list[FusedObject], parent: list[int], root: int) -> set
     return days
 
 
+def _typical_width(
+    days: dict[str | None, dict[str, _Frame]], max_range_m: float
+) -> float:
+    """
+    Smallest footprint worth keeping, from the sightings' own sizes.
+
+    The median width of the outlines at the range of their ground contact,
+    kept between 0.2 and 1 m: 1 m for vehicles, about 0.3 m for hydrants.
+    """
+    widths = [
+        2.0 * scan.contact * math.tan(math.radians(min(scan.width, 170.0)) / 2.0)
+        for day_frames in days.values()
+        for frame in day_frames.values()
+        for scan in frame.scans
+        if math.isfinite(scan.contact) and scan.contact <= max_range_m
+    ]
+    if not widths:
+        return 1.0
+    return float(min(1.0, max(0.2, round(float(np.median(widths)), 1))))
+
+
 def fuse_observations(
     observations: Sequence[Observation],
     frames: Sequence[Any] | None = None,
@@ -888,11 +1550,12 @@ def fuse_observations(
     camera_height_m: float = 2.4,
     min_range_m: float = 2.0,
     max_range_m: float = 30.0,
-    cell_m: float = 0.25,
+    cell_m: float | None = None,
     occupancy_threshold: float = 0.6,
     min_views: int = 2,
-    min_object_width_m: float = 1.0,
+    min_object_width_m: float | None = None,
     split_instances: bool = True,
+    strong_views: int | None = None,
     elevation_sigma_deg: float = 0.75,
     range_sigma_fraction: float = 0.2,
     depth_factor: float = 0.5,
@@ -902,6 +1565,9 @@ def fuse_observations(
     tile_m: float = 300.0,
     project: Project | None = None,
     unproject: Unproject | None = None,
+    aerial: AerialEvidence | None = None,
+    clear_from_m: float | None = None,
+    flat: bool = False,
 ) -> tuple[list[FusedObject], dict[str, int], Unproject]:
     """
     Turn the sightings of one class into objects by occupancy fusion.
@@ -924,17 +1590,31 @@ def fuse_observations(
         camera_height_m: Camera height above the ground.
         min_range_m: Closest range anything is placed at.
         max_range_m: Farthest range a frame votes at.
-        cell_m: Size of a ground cell. A quarter of a meter suits vehicles;
-            use ``0.1`` for hydrants and poles.
+        cell_m: Size of a ground cell. ``None`` takes a quarter of
+            ``min_object_width_m``, between 0.1 and 0.5 m: a quarter of a
+            meter for vehicles, a tenth for hydrants and poles.
         occupancy_threshold: Share of the (range-weighted) votes on a cell
             that must say "occupied".
         min_views: Frames that must agree on a cell, and that an object
             must have been seen in.
         min_object_width_m: Objects whose footprint is shorter than this
-            are dropped.
+            are dropped. ``None`` takes it from the sightings themselves:
+            the typical width of an outline at the range of its ground
+            contact, between 0.2 and 1 m (1 m for vehicles, 0.3 m for
+            hydrants), so small classes need no setting of their own.
         split_instances: Split a blob that frames keep seeing as several
             outlines. Turn off for classes Mapillary segments as one
             surface (buildings, fences, vegetation).
+        strong_views: Frames that, outlining the same cells from three or
+            more directions, place an object there even when the vote turns
+            it down because most frames in range show nothing (an object
+            hidden from part of the street, or one the detector often
+            misses). Such objects have a ``vote_share`` under
+            ``occupancy_threshold``. ``0`` keeps only what the vote accepts.
+            ``None`` uses 5 for classes whose outlines are typically under
+            a meter wide (hydrants, poles) and 0 for the rest: the lines of
+            sight to a narrow object cross at a point, while those to cars
+            parked in a row cross in many places where there is nothing.
         elevation_sigma_deg: One-sigma error of an outline edge's elevation.
         range_sigma_fraction: One-sigma range error as a share of the range.
         depth_factor: Assumed depth of an object behind a visible face, as a
@@ -951,6 +1631,21 @@ def fuse_observations(
         project: Projection to local meters; one centered on the sightings is
             made when omitted.
         unproject: Inverse of ``project``.
+        aerial: Detections of the same class in an overhead image (see
+            :class:`~rapidtools.processing.aerial_evidence.AerialEvidence`).
+            They are used around the street survey only: objects the image
+            alone shows are kept within ``max_range_m`` of its frames, where
+            no frame saw the spot empty. Objects then carry ``sources``.
+        clear_from_m: Closest range at which a frame that shows nothing
+            there counts as having seen the ground empty. For frames that
+            were only searched from some distance out (tiles of a
+            panorama's horizon band, see
+            :mod:`~rapidtools.processing.street_tiles`); ``None`` means
+            from ``min_range_m``.
+        flat: The class lies on the ground (driveways, markings). Its
+            outlines are then read as plans seen aslant (see
+            :func:`set_range_bands`), and a footprint follows its cells
+            instead of being their convex outline.
 
     Returns:
         tuple[list[FusedObject], dict[str, int], Unproject]: The objects,
@@ -989,6 +1684,7 @@ def fuse_observations(
             elevation_sigma_deg,
             range_sigma_fraction,
             depth_factor,
+            flat,
         )
         day = obs.captured_at[:10] if obs.captured_at else None
         frame = days[day].get(obs.image_id)
@@ -1005,6 +1701,15 @@ def fuse_observations(
             frame = days[day][obs.image_id] = _Frame(obs.image_id, x, y, fov=fov)
         frame.scans.append(scan)
         counts['scans'] += 1
+    typical = _typical_width(days, max_range_m)
+    if min_object_width_m is None:
+        min_object_width_m = typical
+    if strong_views is None:
+        strong_views = 5 if typical < 1.0 else 0
+    if cell_m is None:
+        cell_m = min(0.5, max(0.1, min_object_width_m / 4.0))
+    counts['cell_mm'] = int(round(1000.0 * cell_m))
+    counts['min_width_mm'] = int(round(1000.0 * min_object_width_m))
     for cam in frames or ():
         captured = getattr(cam, 'captured_at', None)
         day = captured[:10] if captured else None
@@ -1016,6 +1721,10 @@ def fuse_observations(
             fov = (float(cam.compass_angle or 0.0), float(cam.horizontal_fov_deg))
         days[day][cam.image_id] = _Frame(cam.image_id, x, y, fov=fov)
 
+    local: LocalAerialEvidence | None = None
+    if aerial is not None:
+        local = aerial.to_local(project)
+        counts['aerial_detections'] = len(local.detections)
     objects: list[FusedObject] = []
     pad = max_range_m + 10.0
     for day, day_frames in sorted(days.items(), key=lambda kv: kv[0] or ''):
@@ -1056,12 +1765,30 @@ def fuse_observations(
                     if gx0 - max_range_m <= xy[i, 0] <= gx0 + span + max_range_m
                     and gy0 - max_range_m <= xy[i, 1] <= gy0 + span + max_range_m
                 }
-                if not any(f.scans for f in tile_frames.values()):
+                if not any(f.scans for f in tile_frames.values()) and not (
+                    local is not None
+                    and local.detections_in((gx0, gy0, gx0 + span, gy0 + span))
+                ):
                     continue
                 cells = int(math.ceil(span / cell_m))
                 grid = _Grid(gx0, gy0, cell_m, cells, cells)
                 for frame in tile_frames.values():
-                    _fuse_frame(grid, frame, min_range_m, max_range_m)
+                    _vote_seen(grid, frame, min_range_m, max_range_m)
+                # Free votes matter only where something says "occupied".
+                candidates = grid.views > 0
+                if local is not None:
+                    grid.set_aerial(*local.layers(gx0, gy0, cell_m, cells, cells))
+                    assert grid.aerial_id is not None
+                    candidates |= grid.aerial_id > 0
+                for frame in tile_frames.values():
+                    _vote_empty(
+                        grid,
+                        frame,
+                        candidates,
+                        min_range_m,
+                        max_range_m,
+                        clear_from_m or 0.0,
+                    )
                 objects.extend(
                     _extract(
                         grid,
@@ -1079,6 +1806,8 @@ def fuse_observations(
                         min_parallax_deg=min_parallax_deg,
                         counts=counts,
                         day=day,
+                        strong_views=strong_views,
+                        on_ground=flat,
                     )
                 )
     before = len(objects)
@@ -1089,6 +1818,9 @@ def fuse_observations(
             obs.lon, obs.lat = lon, lat
     counts['merged_days'] = before - len(objects)
     counts['objects'] = len(objects)
+    if aerial is not None:
+        for obj in objects:
+            counts[f'from_{obj.sources}'] += 1
     return objects, dict(counts), unproject
 
 
@@ -1114,4 +1846,12 @@ def object_attributes(obj: FusedObject) -> dict[str, Any]:
     }
     if obj.rms_m is not None:
         out['position_rms_m'] = round(obj.rms_m, 2)
+    if obj.sources is not None:
+        out['sources'] = obj.sources
+    if obj.aerial_offset_m is not None:
+        out['aerial_offset_m'] = obj.aerial_offset_m
+    if obj.vote_share is not None:
+        out['vote_share'] = round(obj.vote_share, 2)
+    if obj.heading_deg is not None:
+        out['heading_deg'] = round(obj.heading_deg, 1)
     return out

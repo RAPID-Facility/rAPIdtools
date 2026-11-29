@@ -105,6 +105,14 @@ and ray-voting baseline, and appearance re-identification.
    street_fusion.scan_from_observation
    street_fusion.set_range_bands
    street_fusion.FusedObject
+   aerial_evidence.AerialEvidence
+   aerial_evidence.LocalAerialEvidence
+   aerial_evidence.estimate_offset
+   aerial_evidence.Registration
+   aerial_evidence.register_to_image
+   street_tiles.tile_layout
+   street_tiles.cut_tile
+   street_tiles.join_tile_masks
    street_structures.discover_structures
    street_structures.label_points
    street_structures.structures_from_points

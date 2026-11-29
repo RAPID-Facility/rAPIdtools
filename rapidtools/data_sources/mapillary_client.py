@@ -1450,8 +1450,11 @@ class MapillaryClient:
                     if not self._is_date_in_range(img_date, start_date, end_date):
                         continue
 
-                    # Assign the clean date object to properties:
+                    # Assign the clean date object to properties, and keep
+                    # the time itself: it is what orders the frames of a
+                    # sequence along their route.
                     props['capture_date'] = img_date
+                    props['capture_time_ms'] = int(timestamp_ms)
 
                 # If a date filter is active, but the image has NO date,
                 # skip the image.

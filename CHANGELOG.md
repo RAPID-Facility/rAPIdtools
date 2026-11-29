@@ -127,8 +127,103 @@ minor releases may change public APIs.
   and 91% with Mapillary's outlines. The matching lives in
   `rapidtools.processing.street_footprints`.
 
+- **Small objects are found at the defaults.** Occupancy fusion voted fire
+  hydrants away: a frame that shows nothing where others outlined an object
+  counts against it, and while Mapillary outlines a parked car in 97 of 100
+  frames out to 20 m, it outlines a hydrant in 9 of 10 frames within 8 m and
+  1 of 10 beyond 20 m, loses it behind a bush from one side, and can skip
+  one in plain view for a whole sequence. For classes with outlines under
+  a meter wide, an object the vote turns down is now kept when five or
+  more frames outlined the same spot from three or more directions (option
+  `strong_views`; `fuse_observations(strong_views=...)`). Every fused
+  object carries a new `vote_share` attribute, under `occupancy_threshold`
+  for objects kept this way. The cell size and the smallest footprint are
+  taken from the sightings themselves (0.25 m and 1 m for vehicles, 0.1 m
+  and about 0.3 m for hydrants), so `min_object_width_m` no longer has to
+  be set for small classes. On a 1 km² box in Altadena, with
+  `DetectionVerifier` (Gemini Flash) after the detection, confirmed
+  hydrants went from 0 at the old defaults, and 28 with a hand-tuned range
+  and cell size, to 47; 38 of the 53 county hydrants along the route are
+  found within 20 m (26 before), and the 9 confirmed hydrants without a
+  county point are all hydrants in the photos. The same vehicles are
+  found as before.
+- **Positions from the edges of the outlines.** The middle of an outline
+  points at the middle of what a frame sees, which for a car seen from
+  beside is nearer its close end, so center bearings crossed behind parked
+  cars. When the sightings spread over 60 degrees or more, a fused object
+  is now placed at the center of the ellipse the left and right edges of
+  its outlines are tangent to. Against 182 cars outlined on a drone
+  orthomosaic the median error went from 0.75 m to 0.68 m, and from 0.77 m
+  to 0.57 m for cars parked at the curb.
+- **Footprints with the object's own size and heading.** The footprint of
+  a fused object was the outline of the grid cells most frames agree on,
+  which reach past a parked car at each end and well past it across. It is
+  now a box fitted so that the left and right edge of every outline touches
+  it, with the direction of its long side in a new `heading_deg` attribute;
+  `length_m`, `width_m` and `footprint_area_m2` describe the box. Against
+  178 cars outlined on a drone orthomosaic, the median length error went
+  from +0.62 m to -0.14 m, the width error from +1.25 m to +0.22 m, the
+  heading error from 7.5 to 3.3 degrees and the overlap (IoU) from 0.48 to
+  0.53; fire hydrants come out 0.4 m across instead of as a patch of
+  cells. Objects seen from too few directions (bearings spread under 60
+  degrees) and classes outlined as one surface keep the outline of their
+  cells. Positions and the objects found do not change.
+- **Small objects on full-resolution tiles.**
+  `MapillaryFeatureExtractor(detection_source='sam3_tiles')` (or a mapping
+  that sends only some classes this way) downloads one frame per
+  `sam3_tile_spacing_m` (10 m) as it was taken, cuts the band of a panorama
+  in which things stand on the ground into tiles of about a thousand pixels
+  (`rapidtools.processing.street_tiles`) and prompts SAM 3 on each; the
+  masks of a frame's tiles are joined into outlines on the frame and go
+  through the same fusion. On pairs of a confirmed hydrant and a frame
+  showing it, SAM 3 on tiles outlined 76 % at 25 to 30 m where Mapillary's
+  detector outlined 2 %. Only the searched frames vote on whether a spot is
+  empty, and none of them on the ground nearer than their tiles show
+  (`fuse_observations(clear_from_m=...)`). Frames are removed after the
+  search unless `keep_full_resolution=True`.
+- **Driveways and other surfaces on the ground keep their shape.** For
+  classes Mapillary labels as flat, an outline is read as the surface's
+  plan seen aslant (`fuse_observations(flat=True)`, set by the extractor):
+  each column covers the ground from its lower to its upper edge, patches
+  cut apart by what stands on the surface are joined, and the footprint
+  follows the cells instead of being their convex outline. Against 29
+  driveways outlined on a drone orthomosaic (a draft set), the median
+  overlap went from 0.45 to 0.52, the footprints' area from 1.68 to 1.03
+  times the driveway's, and footprints spanning two or more driveways from
+  20 to 5 of 327.
+- **Registering a street survey to an overhead image.**
+  `rapidtools.processing.aerial_evidence.register_to_image` moves the
+  assets of a street survey onto the positions of an orthomosaic: objects
+  found in both are tie points, the shift at a place is the median over
+  the tie points within 40 m, and an object is never moved by its own tie.
+  Tie points of one class (parked cars) register every other class the
+  same frames placed. It is a step after detection and needs nothing from
+  the fusion; `Registration` is the object behind it. With the raw SAM 3
+  car outlines of the orthomosaic as ties, the median distance of 183
+  street cars to their reference outlines went from 0.70 m to 0.45 m.
+- **An overhead image as one more source for street-level objects.**
+  `rapidtools.processing.aerial_evidence.AerialEvidence` holds detections
+  of a class in an orthomosaic (with its coverage, what hides the ground,
+  and how reliable it is); given to `MapillaryFeatureExtractor(aerial=...)`
+  or `fuse_observations(aerial=...)`, its evidence is added to the street
+  frames' votes. Objects then carry `sources` (`'both'`, `'street'` or
+  `'aerial'`) and `aerial_offset_m`. `SAM3OrthoFeatureExtractor` records
+  the area it scanned in `scanned_area`, and `'driveway'` is a class alias.
+
 ### Fixed
 
+- **`frame_spacing_m` did not thin.** The image listing only kept the day
+  a photo was taken, so the frames of a sequence could not be put in order
+  and nearly all of them survived the thinning (5,251 of 5,275 at 3 m on a
+  survey where one frame per 3 m leaves about 2,100). The listing now keeps
+  the capture time (`capture_time_ms`), and `thin_frames` thins by position
+  when times do not tell frames apart. Runs that set `frame_spacing_m` now
+  fetch and fuse far fewer frames than before. For small objects leave it
+  at 0: one frame per 3 m found 35 of the 47 hydrants above.
+- **Photos uploaded twice counted twice.** A second upload of the same
+  photo (same instant, same position, another sequence) voted and counted
+  as a view of its own; 1,073 of 17,397 frames in the Altadena box were
+  such copies. They are now left out before any metadata is fetched.
 - **Out of memory regularizing drone crops.** `BuildingRegularizer` kept
   the masks of every crop at full resolution until the end; on the 1.9 cm
   Eaton orthomosaic (432 crops of about 2,900 pixels) that exhausted a
@@ -157,6 +252,11 @@ minor releases may change public APIs.
 
 ### Changed
 
+- **`min_object_width_m` defaults to `None`** in
+  `MapillaryFeatureExtractor`, and `cell_m` and `min_object_width_m` do in
+  `fuse_observations`: occupancy fusion takes them from the sightings (see
+  Added). A value you pass is used as before, and the other localization
+  methods keep 1 m.
 - **`BuildingRegularizer` keeps neighbors apart.** It used to dissolve
   every pair of masks that overlapped by half (so chains of overlaps
   merged whole rows), bridge gaps of up to 15 ft inside a mask, and cut

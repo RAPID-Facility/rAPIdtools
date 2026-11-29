@@ -195,6 +195,256 @@ closest frame that separates them. Each object is then positioned by
 intersecting the center bearings of its sightings, and its footprint is the
 part of the patch most of its outlines cover.
 
+The middle of an outline points at the middle of what a frame sees, which
+for a car seen from beside is nearer its close end, so center bearings from
+before and behind a parked car cross a little behind it. The left and right
+edges of an outline are tangents of the object wherever the frame stands.
+When the sightings spread over 60 degrees or more, the position is therefore
+moved to the center of the ellipse those edges are tangent to. Against 182
+cars outlined on a drone orthomosaic, this brought the median position error
+from 0.75 m to 0.68 m, and for cars parked at the curb from 0.77 m to 0.57 m.
+
+The same edges measure the object. A box is fitted that the left and right
+edge of every outline touches, which gives the object's length, width and
+heading (``heading_deg``, the direction of its long side clockwise from
+north). The box replaces the outline of the grid cells as the footprint,
+because the cells most frames agree on reach past a car at each end and
+well past it across. On 178 cars with an outline in the same orthomosaic
+(about 5.0 by 2.1 m), as median errors:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 34 16 16 16 18
+
+   * - Footprint
+     - Length
+     - Width
+     - Heading
+     - Overlap (IoU)
+   * - Outline of the grid cells
+     - +0.62 m
+     - +1.25 m
+     - 7.5°
+     - 0.48
+   * - Box fitted to the outline edges
+     - -0.14 m
+     - +0.22 m
+     - 3.3°
+     - 0.53
+
+The overlap stays near one half because the centers differ by two-thirds of
+a meter, and much of that is shared by the cars of a block: with the error
+that cars within 40 m of each other have in common taken out, 0.41 m is
+left. That part is a local disagreement between the survey's positions and
+the orthomosaic, not something the placement of one object can remove.
+
+The same outlines tell how often one car comes out as one object, since an
+image from above keeps cars apart that stand side by side. Of the 325
+reference cars, 188 were there when the survey passed, going by the street
+frames themselves. With every frame, 178 of them have exactly one object.
+Two have two, and eight have none of their own, mostly the second of two
+cars side by side in a driveway, which the street sees end-on. A sparser
+survey changes little until a car is no longer seen in three frames:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 14 20 18 20
+
+   * - Frame spacing
+     - Frames
+     - Exactly one object
+     - Two objects
+     - None of its own
+   * - All frames (about 1.3 m)
+     - 5,251
+     - 178
+     - 2
+     - 8
+   * - 3 m
+     - 2,090
+     - 176
+     - 3
+     - 9
+   * - 5 m
+     - 1,312
+     - 176
+     - 2
+     - 10
+   * - 8 m
+     - 864
+     - 172
+     - 0
+     - 16
+   * - 12 m
+     - 589
+     - 163
+     - 0
+     - 25
+
+The grid adapts to the class. The cell size and the smallest footprint worth
+keeping come from the outlines themselves, as their typical width at the
+distance of their ground contact: a quarter-meter grid and a 1 m minimum for
+vehicles, a tenth of a meter and about 0.3 m for fire hydrants. Set
+``min_object_width_m`` or ``cell_m`` to override them.
+
+Small objects the vote turns down
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A frame that shows nothing where others outlined an object votes against it.
+Mapillary outlines a parked car in about 97 of 100 frames out to 20 m, so for
+vehicles that silence is reliable, and it is what tells a parked car from a
+passing one. For a fire hydrant it is not. The detector outlines a hydrant in
+about 9 of 10 frames within 8 m, 6 of 10 at 11 to 14 m, and 1 of 10 beyond
+20 m. A hydrant behind a bush is seen from one side of the bush only, and the
+detector can skip a hydrant in plain view for a whole sequence. Counted as
+votes, those frames remove hydrants that twenty others agree on.
+
+For classes with narrow outlines (under a meter, such as hydrants and poles)
+an object the vote turns down is therefore kept when five or more frames
+outlined the same spot from three or more directions (``strong_views``).
+Their lines of sight cross at a point and fix its place without anyone's
+silence. Every object carries a ``vote_share`` attribute, the share of
+"occupied" among the votes on it. It is near 1 when every frame in range
+outlined the object and below ``occupancy_threshold`` when the object was
+kept on the agreement of its sightings alone. Wide classes are left to the
+vote, because the lines of sight to cars parked in a row cross in many
+places where there is nothing.
+
+Small objects need every frame. ``frame_spacing_m=3`` suits vehicles (334
+of 348 came out the same on the Spokane hold-out) but leaves a hydrant in
+too few frames: of 47 confirmed hydrants in the box below, 35 were found
+again with one frame per 3 m. Leave ``frame_spacing_m`` at 0 for them.
+
+Objects kept this way are real things in the street, but not always the
+thing you asked for: the detector's false hydrants (tree stumps, traffic
+cones, yard signs, mailboxes) are seen just as consistently. Follow the
+detection with :class:`~rapidtools.processing.DetectionVerifier` (see
+`Screening false detections`_). The table shows what this did on the Altadena
+box (1 km², RAPID survey of February 2025), scored against the 53 county
+fire department hydrants the survey passed within 20 m. The county points
+are about 10 m off, so a hydrant counts as found within 20 m.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 58 18 24
+
+   * - Method
+     - Objects
+     - County hydrants found
+   * - Mapillary map features
+     - 136
+     - 42 of 53
+   * - Fusion, vote only
+     - 16
+     - 14 of 53
+   * - Fusion with ``strong_views`` (the default for hydrants)
+     - 75
+     - 38 of 53
+   * - The same after ``DetectionVerifier`` (Gemini Flash)
+     - 47
+     - 38 of 53
+
+The verifier turned down 29 of the candidates, among them yard signs, tree
+stumps, traffic cones and mailboxes. Nine of the 47 it confirmed have no
+county point within 20 m. All nine are hydrants in the photos; the county
+layer has them elsewhere or not at all. In a second box, where the county
+layer is less complete, the same steps confirmed 30 hydrants.
+
+Small objects at full resolution
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Mapillary's detector works on a reduced copy of each photo, and what it
+finds of a hydrant falls off quickly with distance. A segmentation model
+shown the photo as it was taken does not have that limit.
+``detection_source='sam3_tiles'`` downloads frames at full resolution, cuts
+them into tiles of about a thousand pixels and prompts SAM 3 on every tile.
+Of a panorama only the band around the horizon is cut, where things stand
+on the ground (16 tiles for a 13,504 pixel panorama); the masks of a frame's
+tiles are joined, so an object on a seam comes back once. Measured on the
+same 354 pairs of a confirmed hydrant and a frame that shows it:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 35 35
+
+   * - Distance
+     - Outlined by Mapillary's detector
+     - Outlined by SAM 3 on tiles
+   * - 3 to 8 m
+     - 76 %
+     - 95 %
+   * - 11 to 14 m
+     - 43 %
+     - 86 %
+   * - 17 to 20 m
+     - 20 %
+     - 72 %
+   * - 25 to 30 m
+     - 2 %
+     - 76 %
+
+Because every frame now sees a hydrant from 30 m away, few frames are
+needed: one per ``sam3_tile_spacing_m`` (10 m by default) is searched, and
+only those frames have a say on whether a spot is empty.
+
+.. code-block:: python
+
+    hydrants = rt.MapillaryFeatureExtractor(
+        classes=['fire hydrants'],
+        detection_source={'fire hydrants': 'sam3_tiles'},
+        sam3_prompts={'fire hydrants': 'fire hydrant'},
+        region=region,
+    )()
+
+The cost is in the downloads and the GPU. A full-resolution panorama is
+about 7 MB, and a 16 GB GPU gets through about four tiles a second, so a
+kilometer of street at the default spacing takes a hundred frames, 0.7 GB
+of downloads and about seven minutes. The frames are removed again once
+their tiles have been searched, unless ``keep_full_resolution=True``. Other
+classes of the same run are not affected: a mapping in ``detection_source``
+sends only the small ones this way.
+
+Surfaces on the ground
+~~~~~~~~~~~~~~~~~~~~~~
+
+A driveway does not stand on the ground, it is the ground. For classes
+Mapillary labels as flat (driveways, sidewalks, markings) an outline is
+therefore read as the surface's plan seen aslant: each column of it covers
+the ground from where its lower edge meets it to where its upper edge
+does, and no depth has to be assumed. Patches that something standing on
+the surface cuts apart (a parked car hides a strip about two meters wide)
+are joined, and the footprint follows the cells instead of being their
+convex outline, so a driveway keeps its bend and two neighbors stay two.
+
+Against 29 driveways outlined on the Spokane orthomosaic (a draft set,
+traced by SAM 3 from a point and picked by eye):
+
+.. list-table::
+   :header-rows: 1
+   :widths: 46 27 27
+
+   * - Driveway footprints
+     - As upright objects
+     - As surfaces
+   * - Overlap with the outline (IoU), median
+     - 0.45
+     - 0.52
+   * - Outlines with IoU of 0.5 or more
+     - 9 of 29
+     - 17 of 29
+   * - Area against the driveway's, median
+     - 1.68
+     - 1.03
+   * - Share of the footprint off the driveway
+     - 49 %
+     - 28 %
+   * - Footprints spanning two or more driveways
+     - 20
+     - 5
+
+What remains is mostly what the street cannot see: a long driveway running
+back beside the house is outlined as far as the car parked on it.
+
 Each survey day is fused on its own, so a car that left between two surveys
 is not voted away by the later one. Objects from different days on the same
 spot are joined afterward and list both days in ``survey_days``.
@@ -202,10 +452,48 @@ spot are joined afterward and list both days in ``survey_days``.
 Every object records how it was placed (``localization``: ``'triangulated'``,
 or ``'fused'`` when the position is the center of its cells) and how well:
 ``position_sigma_m``, ``parallax_deg`` and ``n_images``. Its footprint is
-described by ``length_m``, ``width_m`` and ``footprint_area_m2``. For small
-objects the footprint is generous in depth, because a pass along one side
-cannot see how deep a car is. ``geometry='footprint'`` stores it as the
-asset's polygon instead of a point.
+described by ``length_m``, ``width_m`` and ``footprint_area_m2``, and by
+``heading_deg`` when it is the box fitted to the outline edges. An object
+seen from too few directions for that (bearings spread under 60 degrees)
+keeps the outline of its cells, which is generous in depth because a pass
+along one side cannot see how deep a car is. ``geometry='footprint'``
+stores the footprint as the asset's polygon instead of a point.
+
+Lining up with an overhead image
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Everything above needs only the street survey. When an orthomosaic of the
+same area exists, its positions and the survey's differ by a shift that
+changes slowly along the route, and much of the distance between a street
+object and its place in the image is that shift, shared with its neighbors.
+:func:`~rapidtools.processing.aerial_evidence.register_to_image` takes it
+out as a step of its own, after detection. Objects found in both sources
+are tie points; the shift at any place is the median over the tie points
+within 40 m, and every asset is moved by the shift at its own place.
+
+.. code-block:: python
+
+    from rapidtools.processing.aerial_evidence import register_to_image
+
+    cars_from_above = rt.SAM3OrthoFeatureExtractor(classes=['car'], ...)(ortho)
+    register_to_image(
+        street_assets,
+        [asset.geometry for asset in cars_from_above],
+        tie_class='vehicles',
+    )
+
+The tie points need not be of the class that is moved. Parked cars, which
+both views place well, also register hydrants and driveways found by the
+same frames. An object is never moved by its own tie, only by those around
+it, so a car parked a meter further on between the two captures stays
+where the street survey saw it. Each asset records the shift taken off in
+``registration_shift_m`` and the tie points behind it in
+``registration_ties``.
+
+On the Spokane hold-out, with the raw SAM 3 car outlines of the orthomosaic
+as the other source (181 tie points), the median distance between 183 street
+cars and their reference outlines went from 0.70 m with one shift for the
+whole survey to 0.45 m.
 
 Placing buildings
 ~~~~~~~~~~~~~~~~~
@@ -702,7 +990,8 @@ track-based method:
    * - ``min_object_width_m``
      - 1 m
      - Once a track has a distance, outlines narrower than this are
-       dropped as fragments.
+       dropped as fragments. (Occupancy fusion takes the value from the
+       sightings instead, unless you set it.)
    * - ``max_single_view_range_m``
      - 30 m
      - A single-view position whose nearest sighting is farther than this

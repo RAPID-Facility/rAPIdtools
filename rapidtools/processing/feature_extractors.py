@@ -417,6 +417,8 @@ class SAM3OrthoFeatureExtractor:
         self.cancel_event = cancel_event
         # Optional default raster so the extractor can run as a pipeline step:
         self.raster_path = Path(raster_path) if raster_path is not None else None
+        # Ground the last scan looked at (WGS84), set by detect():
+        self.scanned_area: BaseGeometry | None = None
         self.prompt = prompt
         self.patch_size = patch_size
         self.unit = unit
@@ -548,7 +550,10 @@ class SAM3OrthoFeatureExtractor:
                 many tiles detected the object). With regularization (the
                 default for building prompts) the outlines have straight,
                 square walls. The collection is empty if nothing was
-                detected.
+                detected. Afterward ``scanned_area`` holds the ground the
+                tiles covered (WGS84), which
+                :class:`~rapidtools.processing.aerial_evidence.AerialEvidence`
+                needs to tell "looked and found nothing" from "never looked".
 
         Raises:
             OperationCanceled:
@@ -568,7 +573,8 @@ class SAM3OrthoFeatureExtractor:
         # instance mode:
         raw_scores: list | None = None if settings.merge_overlaps else []
         raw_views: list | None = None if settings.merge_overlaps else []
-        # Ground footprint (WGS84) of every tile, for the instance fusion:
+        # Ground footprint (WGS84) of every tile, for the instance fusion and
+        # for scanned_area:
         windows: dict[Hashable, BaseGeometry] = {}
 
         with OrthomosaicReader(raster_path) as reader:
@@ -622,10 +628,9 @@ class SAM3OrthoFeatureExtractor:
                 batch_bounds.append(wgs84_bounds)
                 batch_georefs.append(georef)
                 batch_views.append(tile_number)
-                if raw_views is not None:
-                    windows[tile_number] = self._tile_window(
-                        georef, wgs84_bounds, raster_footprint
-                    )
+                windows[tile_number] = self._tile_window(
+                    georef, wgs84_bounds, raster_footprint
+                )
 
                 if len(batch_images) == self.batch_size:
                     run_batch()
@@ -647,6 +652,9 @@ class SAM3OrthoFeatureExtractor:
                 'above); the tiles of those batches were not scanned.'
             )
 
+        # What the scan looked at, for evidence that also needs to know where
+        # nothing was found (see rapidtools.processing.aerial_evidence):
+        self.scanned_area = unary_union(list(windows.values())) if windows else None
         final_collection = PhysicalAssetCollection()
 
         if not settings.merge_overlaps:

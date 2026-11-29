@@ -12,11 +12,19 @@ from rapidtools.processing.street_fusion import (
     N_BINS,
     FusedObject,
     Scan,
+    _footprint,
+    _Grid,
+    _intersect,
+    _tangent_box,
+    _tangent_ellipse,
     fuse_observations,
     object_attributes,
     outline_angles,
     scan_from_observation,
     set_range_bands,
+)
+from rapidtools.processing.street_fusion import (
+    _box_outline as box_corners,
 )
 from rapidtools.processing.street_localization import local_projection
 from rapidtools.processing.street_tracking import CameraFrame
@@ -401,5 +409,276 @@ def test_occupancy_threshold(threshold, expected):
         project=PROJECT,
         unproject=UNPROJECT,
         occupancy_threshold=threshold,
+        strong_views=0,  # the vote alone decides
     )
     assert len(objects) == expected
+
+
+# ==========================================
+# Sizes from the sightings, agreement against the vote, placement by edges
+# ==========================================
+HYDRANT = {'length': 0.4, 'width': 0.4, 'height': 0.9}
+KW = {'project': PROJECT, 'unproject': UNPROJECT}
+
+
+def test_cell_and_minimum_width_come_from_the_sightings():
+    cars, frames = _drive([(3.0, 7.0)])
+    objects, counts, _ = fuse_observations(cars, frames, **KW)
+    assert (counts['cell_mm'], counts['min_width_mm']) == (250, 1000)
+    assert objects[0].vote_share > 0.9
+    assert object_attributes(objects[0])['vote_share'] == round(
+        objects[0].vote_share, 2
+    )
+    small, frames = _drive([{'at': (3.0, 7.0), **HYDRANT}])
+    objects, counts, _ = fuse_observations(small, frames, **KW)
+    assert 100 <= counts['cell_mm'] <= 150 and 200 <= counts['min_width_mm'] <= 600
+    assert len(objects) == 1
+    assert math.hypot(objects[0].x - 3.0, objects[0].y - 7.0) < 0.3
+    # Settings given by hand are kept:
+    _, counts, _ = fuse_observations(
+        small, frames, cell_m=0.2, min_object_width_m=0.5, **KW
+    )
+    assert (counts['cell_mm'], counts['min_width_mm']) == (200, 500)
+
+
+def test_many_agreeing_frames_keep_a_narrow_object_the_vote_turns_down():
+    """A hydrant one pass outlines in every frame and three passes miss."""
+    seen, frames = _drive([{'at': (3.0, 7.0), **HYDRANT}], n=28, spacing=1.5)
+    silent = []
+    for prefix in 'bcd':
+        silent += _drive([], n=28, spacing=1.5, prefix=prefix)[1]
+    voted, _, _ = fuse_observations(seen, frames + silent, strong_views=0, **KW)
+    assert voted == []
+    kept, counts, _ = fuse_observations(seen, frames + silent, **KW)
+    assert len(kept) == 1 and counts['strongly_seen'] == 1
+    assert kept[0].vote_share < 0.6
+    assert math.hypot(kept[0].x - 3.0, kept[0].y - 7.0) < 0.3
+    # Without the silent passes the vote accepts it and nothing is flagged:
+    plain, counts, _ = fuse_observations(seen, frames, **KW)
+    assert len(plain) == 1 and 'strongly_seen' not in counts
+    assert plain[0].vote_share > 0.9
+
+
+def test_agreement_from_one_direction_does_not_override_the_vote():
+    # Seen only while approaching (bearings within one or two directions):
+    # the lines of sight do not cross, so the silent passes decide.
+    seen, frames = _drive([{'at': (3.0, 7.0), **HYDRANT}], n=9, spacing=1.5, x0=-20.0)
+    silent = []
+    for prefix in 'bcd':
+        silent += _drive([], n=28, spacing=1.5, prefix=prefix)[1]
+    objects, counts, _ = fuse_observations(seen, frames + silent, **KW)
+    assert objects == [] and 'strongly_seen' not in counts
+
+
+def test_wide_classes_are_left_to_the_vote():
+    seen, frames = _drive([(3.0, 7.0)], n=28, spacing=1.5)
+    silent = []
+    for prefix in 'bcd':
+        silent += _drive([], n=28, spacing=1.5, prefix=prefix)[1]
+    objects, counts, _ = fuse_observations(seen, frames + silent, **KW)
+    assert objects == [] and 'strongly_seen' not in counts
+    # Asked for by hand, the agreement of the frames keeps the car:
+    objects, counts, _ = fuse_observations(seen, frames + silent, strong_views=5, **KW)
+    assert len(objects) == 1 and counts['strongly_seen'] == 1
+
+
+def _car_edges(cams, center=(0.0, 5.0), length=4.5, width=1.8):
+    corners = np.array(
+        [
+            (center[0] + dx, center[1] + dy)
+            for dx in (-length / 2, length / 2)
+            for dy in (-width / 2, width / 2)
+        ]
+    )
+    az = np.degrees(
+        np.arctan2(
+            corners[None, :, 0] - cams[:, None, 0],
+            corners[None, :, 1] - cams[:, None, 1],
+        )
+    )
+    return az.min(axis=1), az.max(axis=1)
+
+
+def test_tangent_ellipse_sits_on_the_object():
+    # A car parked along the road, 5 m from the camera's path: the middle of
+    # each outline points nearer its close end, so the center bearings cross
+    # behind the car; the ellipse its edges are tangent to does not.
+    cams = np.array([(x, 0.0) for x in np.arange(-12.0, 12.1, 1.5)])
+    left, right = _car_edges(cams)
+    start = np.array([0.3, 5.5])
+    by_centers, cov, _, _ = _intersect(cams, (left + right) / 2.0, start, 0.75)
+    assert cov is not None and by_centers[1] - 5.0 > 0.2
+    by_edges = _tangent_ellipse(cams, left, right, by_centers, 0.75)
+    assert by_edges is not None
+    assert math.hypot(by_edges[0], by_edges[1] - 5.0) < 0.15
+    # Too few views, or edges that close no ellipse (all lines through one
+    # point): no answer, and the caller keeps the intersection.
+    assert _tangent_ellipse(cams[:3], left[:3], right[:3], start, 0.75) is None
+    center = (left + right) / 2.0
+    assert _tangent_ellipse(cams, center, center, start, 0.75) is None
+
+
+def test_objects_seen_from_around_are_placed_by_their_edges():
+    sightings, frames = _drive([(3.0, 7.0)])
+    objects, counts, _ = fuse_observations(sightings, frames, **KW)
+    assert counts['by_edges'] == 1
+    assert math.hypot(objects[0].x - 3.0, objects[0].y - 7.0) < 0.3
+
+
+def _rounded_edges(cams, center, heading_deg, half_length, half_width, power=1.6):
+    """Edge bearings of a box with rounded corners, as each camera sees it."""
+    # The outline |u/a|^r + |v/b|^r = 1 reaches (|a n1|^q + |b n2|^q)^(1/q)
+    # against a unit vector n when 1/q + 1/r = 1.
+    r = power / (power - 1.0)
+    t = np.linspace(0.0, 2.0 * np.pi, 1440, endpoint=False)
+    u = np.sign(np.cos(t)) * np.abs(np.cos(t)) ** (2.0 / r) * half_length
+    v = np.sign(np.sin(t)) * np.abs(np.sin(t)) ** (2.0 / r) * half_width
+    h = math.radians(heading_deg)
+    x = center[0] + u * math.sin(h) + v * math.cos(h)
+    y = center[1] + u * math.cos(h) - v * math.sin(h)
+    az = np.degrees(np.arctan2(x[None] - cams[:, None, 0], y[None] - cams[:, None, 1]))
+    return az.min(axis=1), az.max(axis=1)
+
+
+def test_tangent_box_measures_the_object():
+    # A car parked askew, 6 m from the camera's path: the edges of its
+    # outlines give its center, its heading and both of its sides.
+    cams = np.array([(x, 0.0) for x in np.arange(-12.0, 12.1, 1.5)])
+    left, right = _rounded_edges(cams, (0.5, 6.0), 60.0, 2.3, 0.95)
+    box = _tangent_box(cams, left, right, np.array([0.9, 6.5]), 0.75)
+    assert box is not None
+    center, heading, half_length, half_width = box
+    assert math.hypot(center[0] - 0.5, center[1] - 6.0) < 0.05
+    assert abs(heading - 60.0) < 1.0
+    assert half_length == pytest.approx(2.3, abs=0.05)
+    assert half_width == pytest.approx(0.95, abs=0.05)
+    corners = Polygon(box_corners(center, heading, half_length, half_width))
+    assert corners.area == pytest.approx(4.0 * 2.3 * 0.95, rel=0.05)
+    assert corners.contains(
+        Point(
+            0.5 + 2.0 * math.sin(math.radians(60.0)),
+            6.0 + 2.0 * math.cos(math.radians(60.0)),
+        )
+    )
+    # Edges that close no shape give no box.
+    assert (
+        _tangent_box(cams[:3], left[:3], right[:3], np.array([0.9, 6.5]), 0.75) is None
+    )
+
+
+def test_footprint_is_the_box_the_outline_edges_fit():
+    # The cells most frames agree on reach past a parked car; the box fitted
+    # to the edges of its outlines has the car's own size and heading.
+    car = {'at': (3.0, 7.0), 'yaw': math.radians(20.0)}
+    sightings, frames = _drive([car])
+    objects, counts, _ = fuse_observations(sightings, frames, **KW)
+    assert counts['boxed'] == 1 and len(objects) == 1
+    obj = objects[0]
+    assert len(obj.footprint) == 4
+    assert obj.heading_deg == pytest.approx(70.0, abs=5.0)
+    # (This box has sharp corners, which the fit takes to be rounded: it
+    # comes out a little larger.)
+    assert 4.5 <= obj.length_m <= 5.3 and 1.8 <= obj.width_m <= 2.7
+    assert obj.area_m2 == pytest.approx(obj.length_m * obj.width_m)
+    assert Polygon(obj.footprint).contains(Point(obj.x, obj.y))
+    assert object_attributes(obj)['heading_deg'] == round(obj.heading_deg, 1)
+    # A class outlined as one surface keeps the outline of its cells.
+    sightings, frames = _drive([car])
+    surfaces, counts, _ = fuse_observations(
+        sightings, frames, split_instances=False, **KW
+    )
+    assert 'boxed' not in counts and surfaces[0].heading_deg is None
+    assert 'heading_deg' not in object_attributes(surfaces[0])
+
+
+# ==========================================
+# Surfaces on the ground
+# ==========================================
+def test_range_band_of_a_surface_runs_from_its_near_to_its_far_edge():
+    # Lower edge 8 m out, upper edge 17 m out.
+    scan = Scan(0, np.arange(6), np.full(6, -16.7), np.full(6, -8.0), 1.5, 3.0)
+    upright = set_range_bands(
+        Scan(0, np.arange(6), np.full(6, -16.7), np.full(6, -8.0), 1.5, 3.0)
+    )
+    set_range_bands(scan, flat=True)
+    assert scan.contact == pytest.approx(8.0, abs=0.1)
+    assert 7.0 < scan.lo[0] < 8.0 and 17.0 < scan.hi[0] < 19.5
+    # Read as an upright object, the same outline claims a depth instead.
+    assert upright.hi[0] < 14.0
+
+
+def _slab(center, length, width):
+    """A driveway: a box without height."""
+    return {'at': center, 'length': length, 'width': width, 'height': 0.0}
+
+
+def test_a_driveway_keeps_its_length_when_read_as_a_surface():
+    # 4 m wide and 12 m deep, running away from the street.
+    slab = _slab((2.0, 11.0), 4.0, 12.0)
+    true = Polygon([(0.0, 5.0), (4.0, 5.0), (4.0, 17.0), (0.0, 17.0)])
+
+    def overlap(objects):
+        shape = Polygon(objects[0].footprint).buffer(0)
+        return shape.intersection(true).area / shape.union(true).area
+
+    sightings, frames = _drive([slab], n=28, spacing=1.5)
+    flat, _, _ = fuse_observations(
+        sightings, frames, flat=True, split_instances=False, **KW
+    )
+    sightings, frames = _drive([slab], n=28, spacing=1.5)
+    upright, _, _ = fuse_observations(sightings, frames, split_instances=False, **KW)
+    assert len(flat) == 1 and len(upright) == 1
+    assert overlap(flat) > 0.9 and overlap(upright) < 0.5
+    assert flat[0].length_m == pytest.approx(12.0, abs=2.0)
+    assert flat[0].heading_deg is None
+
+
+def test_what_stands_on_a_surface_does_not_cut_it_in_two():
+    # Two strips of one driveway with a car's width between them, and a
+    # neighbor's driveway 5 m further on.
+    strips = [_slab((1.0, 10.0), 2.0, 8.0), _slab((4.6, 10.0), 2.0, 8.0)]
+    neighbor = _slab((11.6, 10.0), 3.0, 8.0)
+    sightings, frames = _drive([*strips, neighbor], n=30, spacing=1.5)
+    objects, _, _ = fuse_observations(
+        sightings, frames, flat=True, split_instances=False, **KW
+    )
+    assert len(objects) == 2
+    widths = sorted(o.width_m for o in objects)
+    assert widths[0] == pytest.approx(3.0, abs=1.0)
+    assert widths[1] == pytest.approx(5.6, abs=1.2)  # both strips and the gap
+
+
+def test_outline_of_cells_keeps_a_bend():
+    grid = _Grid(0.0, 0.0, 0.25, 80, 80)
+    jj, ii = np.mgrid[8:56, 8:24]  # 12 m by 4 m
+    bar = (jj * grid.nx + ii).ravel()
+    jj, ii = np.mgrid[8:24, 24:56]  # and 8 m more along its foot: an L
+    foot = (jj * grid.nx + ii).ravel()
+    cells = np.concatenate([bar, foot])
+    convex = _footprint(grid, cells)
+    bent = _footprint(grid, cells, convex=False)
+    assert bent[1] == pytest.approx(48.0 + 32.0, rel=0.03)
+    assert convex[1] > 1.2 * bent[1]
+    assert bent[2] == pytest.approx(12.0, abs=0.6) and bent[3] == pytest.approx(
+        12.0, abs=0.6
+    )
+    # A hole a cell wide is closed, and of two pieces the larger is kept.
+    holed = np.setdiff1d(cells, [20 * grid.nx + 12])
+    speck = np.array([70 * grid.nx + 70])
+    assert _footprint(grid, np.concatenate([holed, speck]), convex=False)[1] == (
+        pytest.approx(80.0, rel=0.03)
+    )
+
+
+def test_frames_do_not_clear_what_they_were_not_searched_for():
+    # Frames searched only from 7 m out (tiles of a panorama's horizon band)
+    # pass a car 3.5 m from the route without outlining it.
+    sightings, frames = _drive([(0.0, 3.5)], n=14, spacing=3.0)
+    near = {f'f{i}' for i in range(14) if abs(-20.0 + 3.0 * i) < 6.0}
+    far_only = [s for s in sightings if s.image_id not in near]
+    assert 0 < len(far_only) < len(sightings)
+    cleared, _, _ = fuse_observations(far_only, frames, **KW)
+    assert cleared == []  # the frames next to it saw the spot "empty"
+    kept, _, _ = fuse_observations(far_only, frames, clear_from_m=7.0, **KW)
+    assert len(kept) == 1
+    assert math.hypot(kept[0].x, kept[0].y - 3.5) < 1.0
