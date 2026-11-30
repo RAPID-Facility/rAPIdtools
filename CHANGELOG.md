@@ -180,7 +180,11 @@ minor releases may change public APIs.
   detector outlined 2 %. Only the searched frames vote on whether a spot is
   empty, and none of them on the ground nearer than their tiles show
   (`fuse_observations(clear_from_m=...)`). Frames are removed after the
-  search unless `keep_full_resolution=True`.
+  search unless `keep_full_resolution=True`. On the Altadena box, searching
+  2,316 of the 15,729 frames this way gave 56 candidates, of which the
+  verifier confirmed 51 (75 and 47 from Mapillary's outlines on every
+  frame), and 43 of the 53 county hydrants were found within 20 m (38
+  before).
 - **Driveways and other surfaces on the ground keep their shape.** For
   classes Mapillary labels as flat, an outline is read as the surface's
   plan seen aslant (`fuse_observations(flat=True)`, set by the extractor):
@@ -252,6 +256,26 @@ minor releases may change public APIs.
 
 ### Changed
 
+- **Road centerlines follow curved roads, and intersection corners are
+  rounded.** `RoadwayRegularizer` straightened every skeleton edge within
+  three quarters of a road width, which turned a curved street into its
+  chord, several meters off the pavement. Edges that continue each other
+  through a junction are now chained into one road and a centerline is
+  fitted to each chain: the skeleton is smoothed along its length, the
+  stretch around every junction (where it hooks toward the side road) is
+  left out, and the road is a straight line only if it stays within a fifth
+  of a road width of its chord, and the smoothed curve otherwise. The two
+  branch points a skeleton makes of a four-way crossing count as one
+  junction, and a side road ends on the line of the road it meets. The
+  rebuilt polygons follow the curved centerlines, and the corners between
+  roads that meet are rounded to the largest radius the input surface
+  supports (they were always square). On four 500 m blocks of a 10 cm
+  orthomosaic the median distance from the extracted centerlines to the
+  OpenStreetMap streets went from 1.1 m to 0.5 m, and the share of the
+  rebuilt polygons lying on the scanned surface from 81 % to 87 %. The
+  constants `COLLINEAR_SIMPLIFY_FACTOR` and `FINAL_LINE_SIMPLIFY_TOLERANCE`
+  are gone; centerlines of curved roads now have many vertices, and
+  `azimuth_deg` is still the bearing from the first to the last.
 - **`min_object_width_m` defaults to `None`** in
   `MapillaryFeatureExtractor`, and `cell_m` and `min_object_width_m` do in
   `fuse_observations`: occupancy fusion takes them from the sightings (see

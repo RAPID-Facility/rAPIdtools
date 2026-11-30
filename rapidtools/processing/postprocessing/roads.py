@@ -35,7 +35,7 @@
 # Barbaros Cetiner
 #
 # Last updated:
-# 09-22-2026
+# 11-28-2026
 
 """
 Regularization of raster-derived road polygons into clean centerlines.
@@ -44,8 +44,10 @@ This module provides :class:`RoadwayRegularizer`, a pure-geometry pipeline
 component that converts the jagged blobs produced by raster-to-vector road
 segmentation (e.g., from
 :class:`~rapidtools.processing.SAM3OrthoFeatureExtractor` with the prompt
-``'road'``) into straight centerline segments with statistically sampled
-widths, and rebuilds clean, non-overlapping road polygons from them.
+``'road'``) into clean centerlines with statistically sampled widths, and
+rebuilds non-overlapping road polygons from them. A road comes out
+straight where its skeleton is straight and curved where it curves, and
+the corners of an intersection are rounded where the input shows them so.
 
 All computation happens in a local azimuthal-equidistant projection in US
 survey feet; inputs and outputs are WGS84.
@@ -106,11 +108,23 @@ SKELETON_SNAP_GRID_FT = 0.001  # Grid used to snap Voronoi edge endpoints before
 COORD_ROUNDING_DECIMALS = 1  # Precision used when identifying graph nodes
 DEAD_END_PRUNING_FACTOR = 2.5  # Multiplier of approx_width to identify stub dead-ends
 
-# 4. Collinear Segment Merging
-COLLINEAR_SIMPLIFY_FACTOR = 0.75  # Tolerance for straightening wobbly centerlines
-MIN_SEGMENT_LENGTH_FT = 1.0  # Drop segments shorter than this after simplification
-MAX_MERGE_ANGLE_DEG = 25.0  # Maximum angle difference to merge two lines into one
-FINAL_LINE_SIMPLIFY_TOLERANCE = 2.0  # Final smoothing tolerance applied after merge
+# 4. Centerline Fitting (multipliers of calculated approx_width)
+JUNCTION_MERGE_FACTOR = 1.0  # Junctions joined by an edge shorter than this are one
+JUNCTION_TRIM_FACTOR = 1.0  # Skeleton this close to a junction hooks; it is left out
+MAX_MERGE_ANGLE_DEG = 25.0  # Edges continue each other through a junction within this
+DIRECTION_SPAN_FACTOR = 1.5  # Length of edge its heading beyond a junction is read on
+CURVE_SAMPLE_FACTOR = 0.25  # Spacing of the points a centerline is fitted to
+CURVE_SMOOTHING_FACTOR = 0.75  # Gaussian sigma that takes the wobble out of a skeleton
+STRAIGHT_TOLERANCE_FACTOR = (
+    0.2  # A road is straight if it stays this close to its chord
+)
+CURVE_SIMPLIFY_FACTOR = 0.02  # Vertex tolerance of a curved centerline
+MIN_SEGMENT_LENGTH_FT = 1.0  # Drop centerlines shorter than this
+
+# 4b. Rounded Corners at Intersections
+CORNER_RADIUS_FACTORS = (1.0, 0.75, 0.5, 0.35, 0.25)  # Radii tried, x narrower road
+CORNER_MIN_FIT = 0.8  # Share of a rounded corner that must lie on the input surface
+CORNER_REACH_FACTOR = 3.0  # Neighborhood of a junction worked on, x wider road
 
 # 5. Statistical Width Sampling
 MIN_SAMPLES_PER_SEGMENT = 3  # Min width measurements per road segment
@@ -120,6 +134,35 @@ MEASURING_TAPE_FACTOR = 5.0  # Multiplier of approx_width defining max sampling 
 
 # 6. Output Formatting
 OUTPUT_ROUNDING_DECIMALS = 2  # Decimals used when storing properties (width, azimuth)
+
+
+def _smooth_pinned(values: list[float], sigma: float) -> list[float]:
+    """
+    Gaussian smoothing of a sequence that leaves its two ends where they are.
+
+    The sequence is continued past each end by its mirror image through the
+    end value, which makes the weighted mean at the end the end value itself.
+
+    Example:
+        >>> out = _smooth_pinned([0.0, 0.0, 1.0, 0.0, 0.0], 1.0)
+        >>> out[0], out[-1], 0.3 < out[2] < 0.5
+        (0.0, 0.0, True)
+    """
+    n = len(values)
+    if n < 3 or sigma <= 0:
+        return list(values)
+    reach = min(n - 1, max(1, int(math.ceil(3.0 * sigma))))
+    weights = [math.exp(-0.5 * (k / sigma) ** 2) for k in range(-reach, reach + 1)]
+    total = sum(weights)
+    first, last = values[0], values[-1]
+    padded = (
+        [2.0 * first - values[k] for k in range(reach, 0, -1)]
+        + list(values)
+        + [2.0 * last - values[n - 1 - k] for k in range(1, reach + 1)]
+    )
+    return [
+        sum(w * padded[i + k] for k, w in enumerate(weights)) / total for i in range(n)
+    ]
 
 
 class RoadwayRegularizer(Generic[_OutT]):
@@ -242,9 +285,11 @@ class RoadwayRegularizer(Generic[_OutT]):
         The steps are: project to a local feet-based CRS, drop polygons
         smaller than ``MIN_POLYGON_AREA_SQFT``, fuse near-touching polygons,
         skeletonize with a Voronoi diagram, heal/prune the skeleton graph,
-        remove short stub networks, merge collinear segments, sample widths
-        and azimuths, and finally rebuild WGS84 centerline and polygon
-        assets.
+        remove short stub networks, chain the edges that continue each other
+        and fit a centerline to each chain (straight where the skeleton is,
+        curved where it curves), sample widths and azimuths, and finally
+        rebuild WGS84 centerline and polygon assets, with the corners of
+        intersections rounded where the input shows them rounded.
 
         Args:
             input_assets (PhysicalAssetCollection):
@@ -317,8 +362,10 @@ class RoadwayRegularizer(Generic[_OutT]):
         # 4. Filter Stub Networks
         graph = self._filter_stub_networks(graph, approx_width)
 
-        # 5. Merge Collinear Segments
-        straight_segments = self._merge_collinear_segments(graph, approx_width)
+        # 5. Chain Edges Through Junctions & Fit Centerlines
+        straight_segments = self._merge_collinear_segments(
+            graph, approx_width, all_networks
+        )
 
         # 6. Sample Widths & Azimuth
         analyzed_segments = self._calculate_widths_and_azimuths(
@@ -332,7 +379,7 @@ class RoadwayRegularizer(Generic[_OutT]):
 
         # 8. Reconstruct Polygons & Build Collection
         polygons_collection = self._build_polygons_collection(
-            analyzed_segments, project_to_wgs84
+            analyzed_segments, project_to_wgs84, all_networks
         )
 
         # 9. Default undefined asset types to 'road'
@@ -615,77 +662,343 @@ class RoadwayRegularizer(Generic[_OutT]):
         return filtered_G
 
     def _merge_collinear_segments(
-        self, G: nx.Graph, approx_width: float
+        self, G: nx.Graph, approx_width: float, network: BaseGeometry | None = None
     ) -> list[LineString]:
         """
-        Simplify graph edges and merge collinear sub-segments into straight lines.
+        Turn the skeleton graph into one clean centerline per road.
 
-        Each edge geometry is simplified with a tolerance proportional to
-        ``approx_width`` and split into straight parts. Pairs of parts that
-        share an endpoint and deviate by less than ``MAX_MERGE_ANGLE_DEG`` are
-        merged repeatedly until no further merge is possible.
+        Edges that continue each other through a junction (a road through
+        both would turn by less than ``MAX_MERGE_ANGLE_DEG`` there, see
+        :meth:`_turn_through`) are chained into one road, so a street keeps
+        its line across its side streets.
+        Each chain is then fitted (:meth:`_fit_centerline`): a straight
+        line where the skeleton stays close to its chord, and a smooth curve
+        that follows it otherwise. Junctions closer together than
+        ``JUNCTION_MERGE_FACTOR`` road widths (the two branch points a
+        skeleton makes of a four-way crossing) count as one, and a road that
+        ends at a junction another road runs through ends on that road's
+        line.
 
         Args:
             G (nx.Graph):
                 Healed skeleton graph with ``geom`` edge attributes.
             approx_width (float):
                 Estimated road width in feet.
+            network (BaseGeometry | None):
+                The road surface the skeleton came from. With it, the
+                stretch of skeleton left out around a junction is as long as
+                the junction is wide (twice the distance from its branch
+                point to the edge of the surface): the wider the mouth of an
+                intersection, the farther the skeleton is pulled into it.
+                Without it, one road width is left out.
 
         Returns:
             list[LineString]:
-                Straight, merged centerline segments.
+                The fitted centerlines.
         """
-        logger.info('Merging collinear segments into continuous roads...')
-        straight_segments = []
-        for _, _, data in G.edges(data=True):
-            straightened = data['geom'].simplify(
-                approx_width * COLLINEAR_SIMPLIFY_FACTOR, preserve_topology=False
+        logger.info('Fitting centerlines to the skeleton...')
+        edges, junctions = self._contracted_edges(G, approx_width)
+        if not edges:
+            return []
+        edge_of_surface = network.boundary if network is not None else None
+        reach = {
+            node: JUNCTION_TRIM_FACTOR
+            * max(
+                approx_width,
+                2.0 * edge_of_surface.distance(shapely.Point(node))
+                if edge_of_surface is not None
+                else 0.0,
             )
-            for part in self._get_lines(straightened):
-                if part.length > MIN_SEGMENT_LENGTH_FT:
-                    straight_segments.append(part)
+            for node in junctions
+        }
 
-        merged_something = True
-        while merged_something:
-            merged_something = False
-            for i in range(len(straight_segments)):
-                for j in range(i + 1, len(straight_segments)):
-                    l1, l2 = straight_segments[i], straight_segments[j]
-                    c1, c2 = list(l1.coords), list(l2.coords)
+        # Which edge ends meet at each node, and where each end heads.
+        ends_at: dict[tuple[float, float], list[tuple[int, int]]] = {}
+        for k, (u, v, _) in enumerate(edges):
+            ends_at.setdefault(u, []).append((k, 0))
+            ends_at.setdefault(v, []).append((k, 1))
+        partner: dict[tuple[int, int], tuple[int, int]] = {}
+        for ends in ends_at.values():
+            if len(ends) < 2:
+                continue
+            node = edges[ends[0][0]][ends[0][1]]
+            trim = reach.get(node, JUNCTION_TRIM_FACTOR * approx_width)
+            pairs = []
+            for a in range(len(ends)):
+                for b in range(a + 1, len(ends)):
+                    if ends[a][0] == ends[b][0]:
+                        continue  # the two ends of a loop
+                    turn = self._turn_through(
+                        (edges[ends[a][0]][2], ends[a][1], trim),
+                        (edges[ends[b][0]][2], ends[b][1], trim),
+                        approx_width,
+                    )
+                    pairs.append((turn, ends[a], ends[b]))
+            for turn, one, other in sorted(pairs):
+                if (
+                    turn < MAX_MERGE_ANGLE_DEG
+                    and one not in partner
+                    and other not in partner
+                ):
+                    partner[one], partner[other] = other, one
 
-                    shared = None
-                    if c1[-1] == c2[0]:
-                        shared, other1, other2 = c1[-1], c1[-2], c2[1]
-                        new_coords = c1 + c2[1:]
-                    elif c1[0] == c2[-1]:
-                        shared, other1, other2 = c1[0], c1[1], c2[-2]
-                        new_coords = c2 + c1[1:]
-                    elif c1[-1] == c2[-1]:
-                        shared, other1, other2 = c1[-1], c1[-2], c2[-2]
-                        new_coords = c1 + c2[::-1][1:]
-                    elif c1[0] == c2[0]:
-                        shared, other1, other2 = c1[0], c1[1], c2[1]
-                        new_coords = c1[::-1] + c2[1:]
+        # Follow the pairings from every free end; what is left are rings.
+        chains: list[list[tuple[int, int]]] = []
+        used: set[int] = set()
 
-                    if shared:
-                        a1 = math.atan2(shared[1] - other1[1], shared[0] - other1[0])
-                        a2 = math.atan2(other2[1] - shared[1], other2[0] - shared[0])
-                        diff = math.degrees(
-                            abs((a1 - a2 + math.pi) % (2 * math.pi) - math.pi)
-                        )
-
-                        if diff < MAX_MERGE_ANGLE_DEG:
-                            straight_segments.pop(j)
-                            straight_segments.pop(i)
-                            merged_line = LineString(new_coords).simplify(
-                                FINAL_LINE_SIMPLIFY_TOLERANCE, preserve_topology=False
-                            )
-                            straight_segments.append(merged_line)
-                            merged_something = True
-                            break
-                if merged_something:
+        def follow(k: int, entry: int) -> list[tuple[int, int]]:
+            chain = []
+            while k not in used:
+                used.add(k)
+                chain.append((k, entry))
+                nxt = partner.get((k, 1 - entry))
+                if nxt is None:
                     break
-        return straight_segments
+                k, entry = nxt
+            return chain
+
+        for k in range(len(edges)):
+            for entry in (0, 1):
+                if k not in used and (k, entry) not in partner:
+                    chains.append(follow(k, entry))
+        for k in range(len(edges)):
+            if k not in used:
+                chains.append(follow(k, 0))
+
+        fitted: list[tuple[LineString, list[tuple[float, float]]]] = []
+        through: dict[tuple[float, float], int] = {}
+        for chain in chains:
+            coords: list[tuple[float, float]] = []
+            # Where along the chain each inner junction lies, and its reach:
+            inner: list[tuple[float, float]] = []
+            travelled = 0.0
+            for n, (k, entry) in enumerate(chain):
+                u, v, line = edges[k]
+                part = list(line.coords) if entry == 0 else list(line.coords)[::-1]
+                if n:
+                    node = u if entry == 0 else v
+                    if node in junctions:
+                        inner.append((travelled, reach[node]))
+                    part = part[1:]
+                coords.extend(part)
+                travelled += line.length
+            first = edges[chain[0][0]][chain[0][1]]
+            last = edges[chain[-1][0]][1 - chain[-1][1]]
+            if len(coords) < 2:
+                continue
+            fit = self._fit_centerline(
+                LineString(coords),
+                approx_width,
+                trim_start=reach.get(first, 0.0),
+                trim_end=reach.get(last, 0.0),
+                inner_junctions=inner,
+            )
+            if fit.length <= MIN_SEGMENT_LENGTH_FT:
+                continue
+            for k, entry in chain[1:]:
+                node = edges[k][0] if entry == 0 else edges[k][1]
+                through.setdefault(node, len(fitted))
+            fitted.append((fit, [first, last]))
+
+        # A road that ends at a junction another road runs through ends on
+        # that road's line, which no longer passes through the junction
+        # point exactly.
+        lines = [fit for fit, _ in fitted]
+        for n, (fit, (first, last)) in enumerate(fitted):
+            coords = list(fit.coords)
+            for node, at in ((first, 0), (last, -1)):
+                m = through.get(node)
+                if m is None or m == n:
+                    continue
+                target = lines[m]
+                snapped = target.interpolate(target.project(shapely.Point(coords[at])))
+                coords[at] = (snapped.x, snapped.y)
+            if LineString(coords).length > MIN_SEGMENT_LENGTH_FT:
+                lines[n] = LineString(coords)
+        return [line for line in lines if line.length > MIN_SEGMENT_LENGTH_FT]
+
+    def _contracted_edges(
+        self, G: nx.Graph, approx_width: float
+    ) -> tuple[
+        list[tuple[tuple[float, float], tuple[float, float], LineString]],
+        set[tuple[float, float]],
+    ]:
+        """
+        The graph's edges with junctions that lie close together made one.
+
+        The skeleton of a four-way crossing has two branch points joined by a
+        short edge. Junctions (nodes of degree three or more) joined by an
+        edge shorter than ``JUNCTION_MERGE_FACTOR`` road widths become one
+        node at their mean position, the edge between them is dropped, and
+        the other edges are led to the new node.
+
+        Returns:
+            tuple: The edges as ``(start node, end node, line)`` and the set
+            of junction nodes among their ends.
+        """
+        degree = dict(G.degree())
+        group = {n: n for n in G.nodes}
+
+        def find(n: Any) -> Any:
+            while group[n] != n:
+                group[n] = group[group[n]]
+                n = group[n]
+            return n
+
+        limit = approx_width * JUNCTION_MERGE_FACTOR
+        for u, v, data in G.edges(data=True):
+            if degree[u] >= 3 and degree[v] >= 3 and data['length'] < limit:
+                group[find(u)] = find(v)
+        members: dict[Any, list[Any]] = {}
+        for n in G.nodes:
+            members.setdefault(find(n), []).append(n)
+        place = {}
+        for root, nodes in members.items():
+            x = sum(n[0] for n in nodes) / len(nodes)
+            y = sum(n[1] for n in nodes) / len(nodes)
+            place[root] = (x, y) if len(nodes) > 1 else root
+
+        edges = []
+        for u, v, data in G.edges(data=True):
+            ru, rv = find(u), find(v)
+            if ru == rv and data['length'] < limit:
+                continue  # the short edge inside a crossing
+            for line in self._get_lines(data['geom']):
+                coords = list(line.coords)
+                if len(coords) < 2:
+                    continue
+                # The stored line may run either way between its nodes.
+                if math.dist(coords[0], u) > math.dist(coords[0], v):
+                    coords = coords[::-1]
+                coords[0], coords[-1] = place[ru], place[rv]
+                edges.append((place[ru], place[rv], LineString(coords)))
+        count: dict[tuple[float, float], int] = {}
+        for u, v, _ in edges:
+            count[u] = count.get(u, 0) + 1
+            count[v] = count.get(v, 0) + 1
+        return edges, {n for n, c in count.items() if c >= 3}
+
+    @staticmethod
+    def _turn_through(
+        one: tuple[LineString, int, float],
+        other: tuple[LineString, int, float],
+        approx_width: float,
+    ) -> float:
+        """
+        How sharply a road would turn if two edges at a node were one road.
+
+        Each edge is given with the end that lies at the node (``0`` or
+        ``1``) and the reach of the junction there. The skeleton hooks
+        toward a junction, so nothing within that reach is used: a point is
+        taken on each edge where the reach ends, and another
+        ``DIRECTION_SPAN_FACTOR`` road widths farther on. The road through
+        the node would run along the first edge to its near point, across
+        the junction to the near point of the second, and on along that
+        edge; the larger of the two turns it makes on the way is returned,
+        in degrees. A road that curves gently through a junction makes two
+        small turns the same way, where reading one heading on each side
+        would add them up.
+        """
+
+        def points(edge: tuple[LineString, int, float]) -> tuple[Any, Any]:
+            line, end, trim = edge
+            length = line.length
+            near = min(trim, 0.25 * length)
+            far = min(near + DIRECTION_SPAN_FACTOR * approx_width, length)
+            if end == 1:
+                near, far = length - near, length - far
+            return line.interpolate(near), line.interpolate(far)
+
+        a1, a2 = points(one)
+        b1, b2 = points(other)
+        legs = [
+            math.atan2(a1.y - a2.y, a1.x - a2.x),
+            math.atan2(b1.y - a1.y, b1.x - a1.x),
+            math.atan2(b2.y - b1.y, b2.x - b1.x),
+        ]
+        turns = [
+            abs((legs[k + 1] - legs[k] + math.pi) % (2.0 * math.pi) - math.pi)
+            for k in range(2)
+        ]
+        return math.degrees(max(turns))
+
+    def _fit_centerline(
+        self,
+        path: LineString,
+        approx_width: float,
+        trim_start: float = 0.0,
+        trim_end: float = 0.0,
+        inner_junctions: list[tuple[float, float]] | None = None,
+    ) -> LineString:
+        """
+        Fit a clean centerline to the skeleton of one road.
+
+        The skeleton wobbles with the outline it came from and hooks toward
+        the side road at every junction. Its points within the reach of a
+        junction are left out, the rest is sampled evenly and smoothed along
+        its length with a Gaussian of ``CURVE_SMOOTHING_FACTOR`` road widths,
+        its two ends held in place. If the smoothed line stays within
+        ``STRAIGHT_TOLERANCE_FACTOR`` road widths of the chord between its
+        ends, the road is that chord. Otherwise it is the smoothed line: a
+        curve that follows the road.
+
+        Args:
+            path (LineString):
+                The skeleton of the road, end to end.
+            approx_width (float):
+                Estimated road width in feet.
+            trim_start (float):
+                Reach of the junction the road starts at; ``0`` when it
+                starts at none.
+            trim_end (float):
+                Reach of the junction it ends at.
+            inner_junctions (list[tuple[float, float]] | None):
+                Distance along the path, and reach, of each junction it
+                runs through.
+
+        Returns:
+            LineString:
+                The centerline, from the first to the last point of ``path``.
+        """
+        length = path.length
+        step = max(CURVE_SAMPLE_FACTOR * approx_width, length / 2000.0)
+        n = max(2, int(math.ceil(length / step)) + 1)
+        stations = [k * length / (n - 1) for k in range(n)]
+        hidden = [(d - trim, d + trim) for d, trim in (inner_junctions or [])]
+        # An end is trimmed only where enough road is left beyond it.
+        if trim_start and length > 3.0 * trim_start:
+            hidden.append((0.0, trim_start))
+        if trim_end and length > 3.0 * trim_end:
+            hidden.append((length - trim_end, length))
+        kept = [
+            d
+            for d in stations
+            if d in (0.0, length) or not any(lo < d < hi for lo, hi in hidden)
+        ]
+        if len(kept) < 3:
+            return LineString([path.coords[0], path.coords[-1]])
+        points = [path.interpolate(d) for d in kept]
+        # Sample the line through the kept points evenly again, so that the
+        # stretch across a junction is smoothed like any other.
+        bridged = LineString([(p.x, p.y) for p in points])
+        m = max(3, int(math.ceil(bridged.length / step)) + 1)
+        xs = [0.0] * m
+        ys = [0.0] * m
+        for k in range(m):
+            p = bridged.interpolate(k * bridged.length / (m - 1))
+            xs[k], ys[k] = p.x, p.y
+        sigma = CURVE_SMOOTHING_FACTOR * approx_width / (bridged.length / (m - 1))
+        xs, ys = _smooth_pinned(xs, sigma), _smooth_pinned(ys, sigma)
+        smooth = LineString(list(zip(xs, ys, strict=True)))
+        chord = LineString([smooth.coords[0], smooth.coords[-1]])
+        if chord.length > 0 and all(
+            chord.distance(shapely.Point(c)) < STRAIGHT_TOLERANCE_FACTOR * approx_width
+            for c in smooth.coords
+        ):
+            return chord
+        return smooth.simplify(
+            CURVE_SIMPLIFY_FACTOR * approx_width, preserve_topology=False
+        )
 
     def _calculate_widths_and_azimuths(
         self, segments: list[LineString], network: BaseGeometry, approx_width: float
@@ -804,14 +1117,19 @@ class RoadwayRegularizer(Generic[_OutT]):
         return collection
 
     def _build_polygons_collection(
-        self, analyzed_segments: list[dict[str, Any]], proj_transform: Any
+        self,
+        analyzed_segments: list[dict[str, Any]],
+        proj_transform: Any,
+        network: BaseGeometry | None = None,
     ) -> PhysicalAssetCollection:
         """
         Reconstruct non-overlapping road polygons from analyzed centerlines.
 
         Segments are buffered by half their width (flat caps) from widest to
         narrowest; each new polygon has all previously placed polygons
-        subtracted so that intersections are owned by the wider road.
+        subtracted so that intersections are owned by the wider road. Where
+        roads meet, the corners between them are then rounded as far as the
+        input surface is (:meth:`_rounded_corners`).
 
         Args:
             analyzed_segments (list[dict[str, Any]]):
@@ -820,6 +1138,9 @@ class RoadwayRegularizer(Generic[_OutT]):
                 width (descending).
             proj_transform (Any):
                 A pyproj transform function from the local CRS to WGS84.
+            network (BaseGeometry | None):
+                The input road surface in the local CRS. Corners are rounded
+                only when it is given: it is what says how round they are.
 
         Returns:
             PhysicalAssetCollection:
@@ -830,13 +1151,13 @@ class RoadwayRegularizer(Generic[_OutT]):
         )
         analyzed_segments.sort(key=lambda x: x['width'], reverse=True)
         collection = PhysicalAssetCollection()
-        placed_polys: list[tuple[BaseGeometry, tuple[float, float, float, float]]] = []
+        placed: list[tuple[BaseGeometry, dict[str, Any]]] = []
 
         for item in analyzed_segments:
             poly = item['geometry'].buffer(item['width'] / 2.0, cap_style=2)
 
-            for p, p_bounds in placed_polys:
-                poly_bounds = poly.bounds
+            for p, _ in placed:
+                p_bounds, poly_bounds = p.bounds, poly.bounds
                 if not (
                     poly_bounds[2] < p_bounds[0]
                     or poly_bounds[0] > p_bounds[2]
@@ -849,22 +1170,102 @@ class RoadwayRegularizer(Generic[_OutT]):
                             break
 
             if not poly.is_empty:
-                placed_polys.append((poly, poly.bounds))
-                for part in self._get_geoms(transform(proj_transform, poly)):
-                    if part.geom_type == 'Polygon' and not part.is_empty:
-                        asset = PhysicalAsset(
-                            id=f'poly_{uuid.uuid4().hex[:8]}',
-                            geometry=part,
-                            attributes={
-                                'asset_type': 'road_polygon',
-                                'width_ft': round(
-                                    item['width'], OUTPUT_ROUNDING_DECIMALS
-                                ),
-                                'azimuth_deg': round(
-                                    item['azimuth'], OUTPUT_ROUNDING_DECIMALS
-                                ),
-                            },
-                        )
-                        collection.add(asset)
+                placed.append((poly, item))
+
+        if network is not None:
+            placed = self._rounded_corners(placed, network)
+
+        for poly, item in placed:
+            for part in self._get_geoms(transform(proj_transform, poly)):
+                if part.geom_type == 'Polygon' and not part.is_empty:
+                    asset = PhysicalAsset(
+                        id=f'poly_{uuid.uuid4().hex[:8]}',
+                        geometry=part,
+                        attributes={
+                            'asset_type': 'road_polygon',
+                            'width_ft': round(item['width'], OUTPUT_ROUNDING_DECIMALS),
+                            'azimuth_deg': round(
+                                item['azimuth'], OUTPUT_ROUNDING_DECIMALS
+                            ),
+                        },
+                    )
+                    collection.add(asset)
 
         return collection
+
+    def _rounded_corners(
+        self,
+        placed: list[tuple[BaseGeometry, dict[str, Any]]],
+        network: BaseGeometry,
+    ) -> list[tuple[BaseGeometry, dict[str, Any]]]:
+        """
+        Round the corners between roads that meet, as far as the input does.
+
+        Two strips that meet leave a sharp inside corner, where the pavement
+        of an intersection is rounded. Closing the strips around a junction
+        with a disk of radius ``r`` fills each inside corner with the piece
+        an arc of that radius cuts off. For every corner the largest radius
+        of ``CORNER_RADIUS_FACTORS`` (times the width of the narrower road
+        at the junction) is taken whose piece lies on the input surface by
+        at least ``CORNER_MIN_FIT``; a corner the input shows square stays
+        square. Each piece is joined to the road polygon it borders most.
+
+        Args:
+            placed (list[tuple[BaseGeometry, dict[str, Any]]]):
+                The road polygons with their segments, in the local CRS.
+            network (BaseGeometry):
+                The input road surface in the same CRS.
+
+        Returns:
+            list[tuple[BaseGeometry, dict[str, Any]]]:
+                The polygons with the rounded corners added.
+        """
+        lines = [item['geometry'] for _, item in placed]
+        polys = [poly for poly, _ in placed]
+        tree = shapely.STRtree(lines)
+        junctions: list[tuple[shapely.Point, float, float]] = []
+        for a, line in enumerate(lines):
+            for b in tree.query(line):
+                b = int(b)
+                if b <= a:
+                    continue
+                meet = line.intersection(lines[b])
+                if meet.is_empty:
+                    continue
+                widths = sorted((placed[a][1]['width'], placed[b][1]['width']))
+                for point in self._get_geoms(meet):
+                    at = point if point.geom_type == 'Point' else point.centroid
+                    if all(at.distance(j[0]) > widths[0] for j in junctions):
+                        junctions.append((at, widths[0], widths[1]))
+        if not junctions:
+            return placed
+
+        surface = unary_union(polys)
+        for at, narrow, wide in junctions:
+            reach = CORNER_REACH_FACTOR * wide
+            around = at.buffer(reach)
+            local = surface.intersection(around)
+            taken: list[BaseGeometry] = []
+            for factor in CORNER_RADIUS_FACTORS:
+                r = factor * narrow
+                closed = local.buffer(r).buffer(-r)
+                # Away from the cut edge of the neighborhood, which the
+                # closing rounds as well.
+                pieces = closed.difference(local).intersection(
+                    at.buffer(reach - 1.5 * r)
+                )
+                for piece in self._get_geoms(pieces):
+                    if piece.geom_type != 'Polygon' or piece.area < 1.0:
+                        continue
+                    if any(piece.intersects(t) for t in taken):
+                        continue  # this corner already has a larger radius
+                    if piece.intersection(network).area < CORNER_MIN_FIT * piece.area:
+                        continue
+                    taken.append(piece)
+            for piece in taken:
+                grown = piece.buffer(0.1)
+                owner = max(
+                    range(len(polys)), key=lambda k: grown.intersection(polys[k]).area
+                )
+                polys[owner] = polys[owner].union(grown).buffer(0)
+        return [(poly, item) for poly, (_, item) in zip(polys, placed, strict=True)]

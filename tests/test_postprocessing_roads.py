@@ -38,6 +38,7 @@
 # 09-22-2026
 
 import logging
+import math
 
 import networkx as nx
 import numpy as np
@@ -479,3 +480,173 @@ def test_module_constants_are_sane():
     assert 0 < roads.SKELETON_CLIP_FACTOR < roads.SKELETON_BUFFER_FACTOR
     assert roads.MIN_SEGMENT_LENGTH_FT > 0
     assert 0 < roads.SKELETON_SNAP_GRID_FT < 10 ** (-roads.COORD_ROUNDING_DECIMALS)
+
+
+# ==========================================
+# 8. Curved roads and rounded corners
+# ==========================================
+
+
+def _arc(radius, start_deg, end_deg, center=(0.0, 0.0), n=120):
+    """Points of a circular arc, angles counterclockwise from east."""
+    angles = np.radians(np.linspace(start_deg, end_deg, n))
+    return [
+        (center[0] + radius * math.cos(a), center[1] + radius * math.sin(a))
+        for a in angles
+    ]
+
+
+def _from_wgs84(regularizer, collection):
+    """Geometries of a collection back in the local feet frame of ORIGIN."""
+    project_to_feet, _ = regularizer._get_transformers(ORIGIN)
+    return [transform(project_to_feet, a.geometry) for a in collection]
+
+
+def test_smooth_pinned_keeps_the_ends():
+    values = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 5.0]
+    out = roads._smooth_pinned(values, 1.5)
+    assert out[0] == pytest.approx(0.0) and out[-1] == pytest.approx(5.0)
+    assert max(out[1:4]) - min(out[1:4]) < 0.6  # the zigzag is all but gone
+    assert roads._smooth_pinned([1.0, 2.0], 3.0) == [1.0, 2.0]
+    assert roads._smooth_pinned(values, 0.0) == values
+
+
+def test_process_curved_road_follows_the_curve(regularizer, to_wgs84):
+    """A road on a quarter circle comes back as a curve, not as its chord."""
+    true = LineString(_arc(400.0, 0.0, 90.0))
+    ribbon = true.buffer(15.0, cap_style=2)
+    centerlines, polygons = regularizer(_collection(to_wgs84, ribbon))
+    assert len(centerlines) == 1 and len(polygons) == 1
+    line = _from_wgs84(regularizer, centerlines)[0]
+    assert len(line.coords) > 10
+    # (A skeleton stops about half a width short of each dead end.)
+    assert line.length == pytest.approx(true.length, rel=0.07)
+    # Nowhere farther from the true centerline than a small part of the width
+    # (the chord of this arc would be 117 ft off):
+    assert max(true.distance(Point(c)) for c in line.coords) < 3.0
+    poly = _from_wgs84(regularizer, polygons)[0]
+    assert poly.intersection(ribbon).area / poly.union(ribbon).area > 0.8
+    chord = LineString([true.coords[0], true.coords[-1]]).buffer(15.0, cap_style=2)
+    assert chord.intersection(ribbon).area / chord.union(ribbon).area < 0.2
+    assert centerlines[0].attributes['width_ft'] == pytest.approx(30.0, abs=1.5)
+
+
+def test_process_noisy_straight_road_is_two_points(regularizer, to_wgs84):
+    """Wobble of the outline does not bend a straight road."""
+    col = _collection(to_wgs84, _noisy_ribbon(0, 0, 900, 0, 30, sigma=1.5, seed=3))
+    centerlines, _ = regularizer(col)
+    assert len(centerlines) == 1
+    assert len(centerlines[0].geometry.coords) == 2
+
+
+def test_process_crossing_gives_two_roads_through_it(regularizer, to_wgs84):
+    """The two branch points a skeleton makes of a crossing are one junction."""
+    network = unary_union([_ribbon(0, 0, 800, 0, 30), _ribbon(400, -400, 400, 400, 30)])
+    centerlines, polygons = regularizer(_collection(to_wgs84, network))
+    lines = _from_wgs84(regularizer, centerlines)
+    assert len(lines) == 2
+    assert sorted(round(line.length, -1) for line in lines) == [780.0, 780.0] or all(
+        line.length > 700 for line in lines
+    )
+    assert all(len(line.coords) == 2 for line in lines)
+    assert lines[0].crosses(lines[1])
+    crossing = lines[0].intersection(lines[1])
+    assert math.hypot(crossing.x - 400.0, crossing.y) < 3.0
+
+
+def test_process_side_road_ends_on_the_through_road(regularizer, to_wgs84):
+    """At a T the through road is straight and the side road ends on its line."""
+    network = unary_union([_ribbon(0, 0, 800, 0, 30), _ribbon(400, 0, 400, 400, 24)])
+    centerlines, _ = regularizer(_collection(to_wgs84, network))
+    lines = sorted(_from_wgs84(regularizer, centerlines), key=lambda g: -g.length)
+    assert len(lines) == 2
+    through, side = lines
+    assert len(through.coords) == 2
+    assert max(abs(y) for _, y in through.coords) < 1.5
+    end = min((Point(side.coords[0]), Point(side.coords[-1])), key=through.distance)
+    assert through.distance(end) < 0.5
+
+
+def test_process_rounds_corners_the_input_shows_round(regularizer, to_wgs84):
+    """Rounded intersection corners are kept; square ones stay square."""
+    square = unary_union([_ribbon(0, 0, 800, 0, 30), _ribbon(400, 0, 400, 400, 30)])
+    rounded = square.buffer(25.0).buffer(-25.0)  # corners of 25 ft radius
+    assert rounded.area - square.area > 200.0
+
+    def surface(network):
+        _, polygons = regularizer(_collection(to_wgs84, network))
+        return unary_union(_from_wgs84(regularizer, polygons))
+
+    kept = surface(rounded)
+    plain = surface(square)
+    corners = rounded.difference(square)
+    assert kept.intersection(corners).area > 0.7 * corners.area
+    assert plain.intersection(corners).area < 0.15 * corners.area
+    # Nothing is added away from the junction:
+    assert kept.difference(rounded.buffer(3.0)).area < 1.0
+
+
+def test_fit_centerline_leaves_out_the_hook_at_a_junction(regularizer):
+    """Skeleton near a junction is not trusted; the rest sets the line."""
+    hooked = LineString([(0, 0), (15, 25), (35, 8), (60, 0), (400, 0)])
+    assert len(regularizer._fit_centerline(hooked, 30.0).coords) > 2
+    straight = regularizer._fit_centerline(hooked, 30.0, trim_start=70.0)
+    assert len(straight.coords) == 2
+    assert straight.coords[0] == pytest.approx((0.0, 0.0), abs=1e-9)
+    assert straight.coords[-1] == pytest.approx((400.0, 0.0), abs=1e-9)
+    # Through a junction in the middle, a sideways pull is bridged:
+    pulled = LineString([(0, 0), (170, 0), (200, 14), (230, 0), (400, 0)])
+    bridged = regularizer._fit_centerline(pulled, 30.0, inner_junctions=[(200.6, 40.0)])
+    assert len(bridged.coords) == 2
+    kept = regularizer._fit_centerline(pulled, 30.0)
+    assert len(kept.coords) > 2
+    # Too short to trim, or to fit at all:
+    short = LineString([(0, 0), (30, 5), (60, 0)])
+    assert regularizer._fit_centerline(short, 30.0, trim_start=30.0).length > 0
+    stub = regularizer._fit_centerline(LineString([(0, 0), (3, 0)]), 30.0)
+    assert list(stub.coords) == [(0.0, 0.0), (3.0, 0.0)]
+
+
+def test_contracted_edges_merge_close_junctions(regularizer):
+    """Two branch points a short edge apart become one node between them."""
+    G = _graph_from_lines(
+        LineString([(0, 0), (100, 0)]),
+        LineString([(100, 0), (100, 100)]),
+        LineString([(100, 0), (110, 0)]),  # the short edge inside the crossing
+        LineString([(110, 0), (110, -100)]),
+        LineString([(110, 0), (200, 0)]),
+    )
+    edges, junctions = regularizer._contracted_edges(G, approx_width=20.0)
+    assert len(edges) == 4
+    assert junctions == {(105.0, 0.0)}
+    assert all((105.0, 0.0) in (u, v) for u, v, _ in edges)
+    assert all(line.coords[0] == u and line.coords[-1] == v for u, v, line in edges)
+    # Farther apart than a road width, they stay two junctions:
+    _, apart = regularizer._contracted_edges(G, approx_width=5.0)
+    assert apart == {(100.0, 0.0), (110.0, 0.0)}
+
+
+def test_merge_keeps_a_ring_and_an_empty_graph(regularizer):
+    """A road that closes on itself is one line; no edges give no lines."""
+    ring = _arc(200.0, 0.0, 360.0, n=240)
+    half = len(ring) // 2
+    G = _graph_from_lines(LineString(ring[: half + 1]), LineString(ring[half:]))
+    merged = regularizer._merge_collinear_segments(G, approx_width=30.0)
+    assert len(merged) == 1
+    assert merged[0].length == pytest.approx(2 * math.pi * 200.0, rel=0.05)
+    assert regularizer._merge_collinear_segments(nx.Graph(), 30.0) == []
+
+
+def test_rounded_corners_need_roads_that_meet(regularizer):
+    """Without a junction nothing is rounded."""
+    segments = [
+        {'geometry': LineString([(0, 0), (400, 0)]), 'width': 30.0, 'azimuth': 90.0},
+        {
+            'geometry': LineString([(0, 200), (400, 200)]),
+            'width': 30.0,
+            'azimuth': 90.0,
+        },
+    ]
+    placed = [(s['geometry'].buffer(15.0, cap_style=2), s) for s in segments]
+    network = unary_union([poly for poly, _ in placed]).buffer(5.0)
+    assert regularizer._rounded_corners(placed, network) is placed

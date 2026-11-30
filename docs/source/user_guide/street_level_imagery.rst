@@ -404,6 +404,38 @@ their tiles have been searched, unless ``keep_full_resolution=True``. Other
 classes of the same run are not affected: a mapping in ``detection_source``
 sends only the small ones this way.
 
+On the Altadena box of the previous section this found more hydrants from
+fewer frames, and far fewer things that are not hydrants:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 30 30
+
+   * -
+     - Mapillary's outlines, every frame
+     - SAM 3 on tiles, one frame per 10 m
+   * - Frames used
+     - 15,729
+     - 2,316
+   * - Candidates
+     - 75
+     - 56
+   * - Confirmed by ``DetectionVerifier``
+     - 47
+     - 51
+   * - County hydrants found within 20 m
+     - 38 of 53
+     - 43 of 53
+
+Of the 47 hydrants confirmed on Mapillary's outlines, 45 were found again,
+a median of 5 cm from where the other route had put them. Three more
+candidates got no verdict from the verifier and stand on hydrants it had
+confirmed before, so the run found 54 hydrants in all. Because nearly every
+searched frame in range outlines a hydrant, the vote works as it does for
+vehicles: the median ``vote_share`` of the confirmed hydrants was 0.93, and
+only two were kept on the agreement of their sightings alone. The run took
+three hours on a 16 GB GPU.
+
 Surfaces on the ground
 ~~~~~~~~~~~~~~~~~~~~~~
 
