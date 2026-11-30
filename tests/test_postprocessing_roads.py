@@ -650,3 +650,22 @@ def test_rounded_corners_need_roads_that_meet(regularizer):
     placed = [(s['geometry'].buffer(15.0, cap_style=2), s) for s in segments]
     network = unary_union([poly for poly, _ in placed]).buffer(5.0)
     assert regularizer._rounded_corners(placed, network) is placed
+
+
+def test_rounded_corners_where_an_end_is_a_float_step_off_the_road(regularizer):
+    """A side road put on a through road meets it without touching exactly."""
+    through = LineString([(0, 0), (800, 0)])
+    side = LineString([(400, 1e-12), (400, 400)])  # as a projection leaves it
+    assert not side.intersects(through)
+    road = through.buffer(15.0, cap_style=2)
+    placed = [
+        (road, {'geometry': through, 'width': 30.0, 'azimuth': 90.0}),
+        (
+            side.buffer(15.0, cap_style=2).difference(road),
+            {'geometry': side, 'width': 30.0, 'azimuth': 0.0},
+        ),
+    ]
+    square = unary_union([poly for poly, _ in placed])
+    network = square.buffer(25.0).buffer(-25.0)
+    rounded = unary_union([p for p, _ in regularizer._rounded_corners(placed, network)])
+    assert rounded.area - square.area > 150.0

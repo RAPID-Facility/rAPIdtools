@@ -125,6 +125,7 @@ MIN_SEGMENT_LENGTH_FT = 1.0  # Drop centerlines shorter than this
 CORNER_RADIUS_FACTORS = (1.0, 0.75, 0.5, 0.35, 0.25)  # Radii tried, x narrower road
 CORNER_MIN_FIT = 0.8  # Share of a rounded corner that must lie on the input surface
 CORNER_REACH_FACTOR = 3.0  # Neighborhood of a junction worked on, x wider road
+JUNCTION_TOUCH_FT = 0.01  # Centerlines this close to each other meet
 
 # 5. Statistical Width Sampling
 MIN_SAMPLES_PER_SEGMENT = 3  # Min width measurements per road segment
@@ -1225,13 +1226,18 @@ class RoadwayRegularizer(Generic[_OutT]):
         tree = shapely.STRtree(lines)
         junctions: list[tuple[shapely.Point, float, float]] = []
         for a, line in enumerate(lines):
-            for b in tree.query(line):
-                b = int(b)
+            near = tree.query(line, predicate='dwithin', distance=JUNCTION_TOUCH_FT)
+            for b in sorted(int(k) for k in near):
                 if b <= a:
                     continue
                 meet = line.intersection(lines[b])
                 if meet.is_empty:
-                    continue
+                    # The end of a side road is put on the road it meets by
+                    # projection, which lands on that line only to float
+                    # precision: the two need not intersect exactly.
+                    meet = shapely.Point(
+                        shapely.shortest_line(line, lines[b]).coords[0]
+                    )
                 widths = sorted((placed[a][1]['width'], placed[b][1]['width']))
                 for point in self._get_geoms(meet):
                     at = point if point.geom_type == 'Point' else point.centroid
