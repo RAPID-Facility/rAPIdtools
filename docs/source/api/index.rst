@@ -246,7 +246,11 @@ Data sources
    DroneCamera
    read_drone_images
    read_pose_table
+   read_survey_xmp_tags
+   repair_frame_shift
    write_pose_metadata
+   TerrainModel
+   geoid_height
 
 Datasets, configuration and authentication
 ------------------------------------------

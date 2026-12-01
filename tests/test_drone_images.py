@@ -14,6 +14,8 @@ from rapidtools.data_sources import (
     read_drone_image,
     read_drone_images,
     read_pose_table,
+    read_survey_xmp_tags,
+    repair_frame_shift,
     write_pose_metadata,
 )
 from rapidtools.data_sources.drone_images import (
@@ -382,3 +384,140 @@ def test_focal_plane_resolution_and_below_sea_level(tmp_path):
         exif[0x8825] = gps
         image.save(path, exif=exif)
     assert read_drone_image(path).elevation_m == pytest.approx(-312.0)
+
+
+# ------------------------------------------------- survey cameras (Pix4D tags)
+def survey_photo(
+    path,
+    lat=34.0783,
+    lon=-118.5716,
+    altitude=322.7,
+    yaw=179.3,
+    tilt=30.0,
+    gps_time=None,
+    subsecond=None,
+    tagged=True,
+):
+    """A photo tagged the way a PPK logger tags a separate camera body."""
+    exif = Image.Exif()
+    exif[0x010F] = 'SONY'
+    ifd = {0xA405: 35}  # FocalLengthIn35mmFilm
+    if subsecond is not None:
+        ifd[0x9291] = f'{round(subsecond * 1000):03d}'
+    exif[0x8769] = ifd
+    if tagged and gps_time is not None:
+        whole = int(gps_time)
+        exif[0x8825] = {
+            7: (
+                float(whole // 3600),
+                float(whole % 3600 // 60),
+                whole % 60 + gps_time - whole,
+            )
+        }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new('RGB', (600, 400), 'gray').save(path, 'JPEG', exif=exif)
+    if tagged:
+        packet = (
+            '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description '
+            'xmlns:exif="http://ns.adobe.com/exif/1.0/" '
+            'xmlns:Camera="http://pix4d.com/camera/1.0/" '
+            f'exif:GPSLatitude="{lat:.8f}" exif:GPSLongitude="{lon:.8f}" '
+            f'exif:GPSAltitude="{altitude}" exif:GPSAltitudeRef="0" '
+            f'Camera:Roll="0.5" Camera:Yaw="{yaw}" Camera:Pitch="{tilt}" '
+            'Camera:GPSXYAccuracy="0.013" Camera:GPSZAccuracy="0.020"/>'
+            '</rdf:RDF></x:xmpmeta>'
+        )
+        _insert_xmp(path, packet.encode())
+    return path
+
+
+def test_pix4d_tags_give_the_pose_of_a_survey_camera(tmp_path):
+    path = survey_photo(tmp_path / 'DSC00100.JPG')
+    tags = read_survey_xmp_tags(path)
+    assert tags['Camera:Pitch'] == '30.0' and tags['exif:GPSLatitude'] == '34.07830000'
+    assert read_xmp_tags(path) == {}  # no DJI block
+    camera = read_drone_image(path)
+    # Pix4D measures the tilt from straight down: 30 is a lens 60 below level.
+    assert camera.pitch_deg == pytest.approx(-60.0)
+    assert camera.yaw_deg == pytest.approx(179.3) and camera.roll_deg == 0.5
+    assert (camera.lat, camera.lon) == (34.0783, -118.5716)
+    assert camera.elevation_m == camera.absolute_altitude_m == 322.7
+    assert camera.properties['pose_source'] == 'pix4d_camera'
+    assert camera.properties['position_accuracy_m'] == 0.013
+    assert camera.properties['altitude_accuracy_m'] == 0.02
+    assert camera.focal_px == pytest.approx(35 * math.hypot(600, 400) / 43.2666)
+    # An ellipsoidal altitude becomes a height above sea level.
+    lifted = read_drone_image(path, geoid_height_m=-35.0, pitch_offset_deg=1.5)
+    assert lifted.elevation_m == pytest.approx(357.7)
+    assert lifted.pitch_deg == pytest.approx(-58.5)
+    nadir = read_drone_image(survey_photo(tmp_path / 'nadir.JPG', tilt=0.0))
+    assert nadir.pitch_deg == -90.0
+
+
+def test_photos_with_the_same_name_in_two_flights_keep_their_own_ids(tmp_path):
+    survey_photo(tmp_path / 'Area1' / 'DSC00002.JPG')
+    survey_photo(tmp_path / 'Area2' / 'Group1' / 'DSC00002.JPG')
+    cameras = read_drone_images(tmp_path)
+    assert [c.image_id for c in cameras] == ['Area1_DSC00002', 'Area2_Group1_DSC00002']
+    plain = read_drone_images(tmp_path, unique_ids=False)
+    assert [c.image_id for c in plain] == ['DSC00002', 'DSC00002']
+    single = read_drone_images(tmp_path / 'Area1')
+    assert [c.image_id for c in single] == ['DSC00002']  # nothing to tell apart
+
+
+def shifted_flight(folder, shift, count=40, regular=False):
+    """
+    A flight line whose logger wrote each pose ``shift`` files late.
+
+    Photo ``i`` was exposed at ``times[i]`` at latitude ``34 + i / 1e4``; its
+    file carries the pose and GPS time of exposure ``i - shift`` and its own
+    camera clock fraction.
+    """
+    rng = np.random.default_rng(3)
+    steps = np.full(count, 1.15) if regular else 1.15 + rng.uniform(-0.1, 0.1, count)
+    times = 61000.0 + np.cumsum(steps)
+    clock_offset = 0.37  # camera clock against GPS time
+    for i in range(count):
+        source = i - shift
+        tagged = 0 <= source < count
+        survey_photo(
+            folder / f'DSC{i + 1:05d}.JPG',
+            lat=34.0 + (source if tagged else 0) / 1e4,
+            gps_time=float(times[source]) if tagged else None,
+            subsecond=float((times[i] + clock_offset) % 1.0),
+            tagged=tagged,
+        )
+    return times
+
+
+def test_poses_written_one_frame_off_are_paired_with_their_photos(tmp_path, caplog):
+    shifted_flight(tmp_path / 'late', shift=1)
+    raw = read_drone_images(tmp_path / 'late', repair_shifted_poses=False)
+    assert len(raw) == 39  # the first file got no pose at all
+    assert raw[0].image_id == 'DSC00002' and raw[0].lat == pytest.approx(34.0)
+    with caplog.at_level('WARNING'):
+        fixed = read_drone_images(tmp_path / 'late')
+    assert 're-paired 38 photos' in caplog.text
+    # Photo i + 1 was exposed at latitude 34 + i / 1e4; its own pose sat in
+    # the next file. The last photo's pose was never written and it is dropped.
+    assert [c.image_id for c in fixed] == [f'DSC{i:05d}' for i in range(2, 40)]
+    for camera in fixed:
+        number = int(camera.image_id[3:]) - 1
+        assert camera.lat == pytest.approx(34.0 + number / 1e4)
+        assert camera.properties['pose_frame_shift'] == 1
+    assert repair_frame_shift(raw)[0].lat == pytest.approx(34.0001)
+
+
+def test_consistent_or_undecidable_flights_are_left_alone(tmp_path):
+    shifted_flight(tmp_path / 'fine', shift=0)
+    fine = read_drone_images(tmp_path / 'fine')
+    assert len(fine) == 40 and 'pose_frame_shift' not in fine[0].properties
+    assert fine[5].lat == pytest.approx(34.0005)
+    # A perfectly regular trigger fits every shift: nothing can be decided.
+    shifted_flight(tmp_path / 'regular', shift=1, regular=True)
+    regular = read_drone_images(tmp_path / 'regular')
+    assert len(regular) == 39 and 'pose_frame_shift' not in regular[0].properties
+    # Too few photos, or photos without the time stamps, are not judged.
+    assert repair_frame_shift(fine[:5])[0].lat == fine[0].lat
+    bare = [make_camera(image_id=f'p{i}') for i in range(20)]
+    assert repair_frame_shift(bare) == bare

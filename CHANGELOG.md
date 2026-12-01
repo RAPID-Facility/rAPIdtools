@@ -9,6 +9,52 @@ minor releases may change public APIs.
 
 ### Added
 
+- **Drone view sets that cover the whole exterior.** `DroneViewSelector`
+  and `DroneImageExtractor` now pick, for every asset, the photos that
+  together show all of its sides at the best resolution the flight offers,
+  instead of the four that show the most surface area. A view is scored by
+  the pixels per meter it resolves on each surface patch in the patch's
+  coarser direction (`surface_resolution`), as a share of the finest
+  resolution any photo has at that asset (or of `target_px_per_m`, to say
+  what is enough). The roof and each wall side count the same whatever
+  their area (`balance_sides`), sides follow the footprint's own axes, and
+  walls shared with an adjoining footprint are left out. Photos are added
+  until the set holds 95% of what the whole flight shows of the asset
+  (`completeness`); `max_views` now defaults to no limit. A photo that cuts
+  the asset off is ranked lower but still used, and credited in full, when
+  it shows a wall better than any other. New outputs: `resolution_by_side`
+  and `flight_coverage` on the view set, `drone_px_per_m_<side>` and
+  `drone_flight_coverage` on the asset, `resolution_px_per_m` on each crop.
+  Tuned on a 3,274-photo oblique survey of Pacific Palisades (Sony ILX-LR1
+  on a WISPR SkyScout); on the 150 buildings well inside the survey the
+  resolution reached went from 75 to 117 px/m on roofs, 47 to 55 on walls
+  and 32 to 43 on the worst side of each building, with 7.5 photos per
+  building, 95% of what all photos together hold.
+- **Photos from survey cameras with a PPK logger.** `read_drone_images`
+  reads the Pix4D-style `Camera:Yaw/Pitch/Roll` and `exif:GPS*` XMP tags
+  such loggers write (`read_survey_xmp_tags`), takes a `geoid_height_m` for
+  loggers that record ellipsoidal heights and a `pitch_offset_deg`, and
+  gives photos that share a file name across flights distinct IDs.
+- **Poses written a frame off are re-paired.** `repair_frame_shift` (on by
+  default in `read_drone_images`) detects sessions in which the logger
+  wrote every pose into the neighboring file, from the GPS time of the
+  pose and the camera's own sub-second clock, and gives each photo its own
+  pose back.
+- **`TerrainModel`.** A grid of ground elevations that answers
+  `(lon, lat) -> elevation`, from the USGS 3D Elevation Program
+  (`TerrainModel.from_usgs`) or any DEM (`from_geotiff`), accepted wherever
+  a ground elevation is. `geoid_height` looks up the NOAA geoid height.
+
+### Changed
+
+- `DroneViewSelector`: `max_views` defaults to `None` (was 4), `min_gain`
+  to 0.01 (was 0.03) and `seen_threshold` to 0.15 (was 0.25);
+  `target_px_per_m` defaults to `None`, the finest resolution of the flight
+  at the asset (was 15); `full_incidence_deg` is gone, since views are
+  scored by resolved pixels and not by an incidence cap. `clip_penalty` now
+  orders the picks without reducing reported coverage. Pose refinement asks
+  SAM 3 for reduced-size masks, which keeps 60-megapixel photos in memory.
+
 - **One footprint per building from a tiled scan.**
   `SAM3OrthoFeatureExtractor(merge_overlaps=False)` no longer keeps the
   best-scoring copy of each detection: the views of an object from all the

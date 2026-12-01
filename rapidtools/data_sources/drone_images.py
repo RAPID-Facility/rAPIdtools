@@ -35,7 +35,7 @@
 # Barbaros Cetiner
 #
 # Last updated:
-# 11-12-2026
+# 12-01-2026
 
 """
 Camera poses of drone photographs.
@@ -43,7 +43,8 @@ Camera poses of drone photographs.
 A drone photo is useful for asset-level analysis only once it is known where
 the camera was and where it pointed. This module reads that pose from the
 metadata the aircraft writes (EXIF GPS tags plus the DJI ``drone-dji`` XMP
-block with gimbal angles and the height above the take-off point), or from a
+block with gimbal angles and the height above the take-off point), from the
+Pix4D-style tags the PPK logger of a survey camera writes, or from a
 sidecar table for other vendors, and wraps it in :class:`DroneCamera`, a
 pinhole camera that projects world points into the photo and back.
 
@@ -105,6 +106,11 @@ _EARTH_RADIUS_M = 6_371_000.0
 _XMP_HEADER = b'http://ns.adobe.com/xap/1.0/\x00'
 _XMP_TAG = re.compile(
     r'drone-dji:([A-Za-z0-9]+)\s*(?:=\s*"([^"]*)"|>([^<]*)<)', re.DOTALL
+)
+#: Tags of the Pix4D ``Camera`` namespace and the XMP ``exif`` namespace,
+#: written by PPK camera loggers (WISPR SkyScout, Emlid, senseFly and others).
+_XMP_SURVEY_TAG = re.compile(
+    r'\b(Camera|exif):([A-Za-z0-9]+)\s*(?:=\s*"([^"]*)"|>([^<]*)<)', re.DOTALL
 )
 _GPS_IFD = 0x8825
 _EXIF_IFD = 0x8769
@@ -495,18 +501,51 @@ def read_xmp_tags(path: str | Path) -> dict[str, str]:
         >>> tags['GimbalPitchDegree']  # doctest: +SKIP
         '-45.00'
     """
+    tags: dict[str, str] = {}
+    for name, attribute, element in _XMP_TAG.findall(_xmp_packet(path)):
+        tags.setdefault(name, (attribute or element).strip())
+    return tags
+
+
+def _xmp_packet(path: str | Path) -> str:
+    """Text of the XMP packet of a photo; empty when it has none."""
     with open(path, 'rb') as handle:
         head = handle.read(XMP_SCAN_BYTES)
     start = head.find(b'<x:xmpmeta')
     if start < 0:
         start = head.find(b'<rdf:RDF')
     if start < 0:
-        return {}
+        return ''
     end = head.find(b'</x:xmpmeta>', start)
-    packet = head[start : end if end > 0 else len(head)].decode('utf-8', 'ignore')
+    return head[start : end if end > 0 else len(head)].decode('utf-8', 'ignore')
+
+
+def read_survey_xmp_tags(path: str | Path) -> dict[str, str]:
+    """
+    Read the Pix4D-style pose tags of a photo.
+
+    Survey cameras that are not part of the aircraft (a Sony or Phase One
+    body triggered by a PPK logger, for example) do not write DJI metadata.
+    Their loggers write the pose in the ``Camera`` namespace Pix4D defined
+    (``Camera:Yaw``, ``Camera:Pitch``, ``Camera:Roll``, ``Camera:GPSXYAccuracy``,
+    ``Camera:GPSZAccuracy``) and the position in the XMP ``exif`` namespace.
+
+    Args:
+        path: Image file.
+
+    Returns:
+        dict[str, str]: Tag name with its namespace (``'Camera:Pitch'``,
+        ``'exif:GPSLatitude'``) to its raw text value; empty when the file
+        has no such tags.
+
+    Example:
+        >>> tags = read_survey_xmp_tags('DSC00100.JPG')  # doctest: +SKIP
+        >>> tags['Camera:Pitch']  # doctest: +SKIP
+        '30.022'
+    """
     tags: dict[str, str] = {}
-    for name, attribute, element in _XMP_TAG.findall(packet):
-        tags.setdefault(name, (attribute or element).strip())
+    for space, name, attribute, element in _XMP_SURVEY_TAG.findall(_xmp_packet(path)):
+        tags.setdefault(f'{space}:{name}', (attribute or element).strip())
     return tags
 
 
@@ -556,6 +595,8 @@ def read_drone_image(
     takeoff_elevation_m: float = 0.0,
     default_hfov_deg: float = DEFAULT_HFOV_DEG,
     yaw_offset_deg: float = 0.0,
+    geoid_height_m: float = 0.0,
+    pitch_offset_deg: float = 0.0,
 ) -> DroneCamera | None:
     """
     Read the camera pose of one drone photo from its EXIF and XMP metadata.
@@ -567,6 +608,14 @@ def read_drone_image(
     the EXIF ``GPSImgDirection`` after that. The lens comes from the
     calibrated focal length, the 35 mm equivalent or the focal-plane
     resolution, in that order.
+
+    Photos from a survey camera with a PPK logger carry Pix4D-style tags
+    instead (see :func:`read_survey_xmp_tags`). Those are read the same way,
+    with two differences that follow from how such loggers work: the pitch
+    is measured from straight down (``Camera:Pitch`` of 30 is a lens 30
+    degrees off nadir, stored here as ``pitch_deg = -60``), and the altitude
+    is the height above the ellipsoid, so ``geoid_height_m`` is needed to
+    compare it with terrain elevations.
 
     Args:
         path: Image file.
@@ -581,6 +630,15 @@ def read_drone_image(
             has no lens data. Defaults to 73.7 (a 24 mm equivalent lens).
         yaw_offset_deg: Added to the recorded yaw, for a compass bias found
             by calibration.
+        geoid_height_m: Height of the geoid above the ellipsoid at the site
+            (about -35 in Los Angeles, +48 in Zurich). Subtracted from
+            absolute altitudes, which turns the ellipsoidal heights GPS
+            receivers record into heights above sea level.
+            :class:`~rapidtools.data_sources.TerrainModel` looks the value
+            up for sites in the United States. Leave at ``0`` when the
+            altitudes already are above sea level.
+        pitch_offset_deg: Added to the recorded pitch, for a mount bias
+            found by calibration.
 
     Returns:
         DroneCamera | None: The pose, or ``None`` when the photo has no
@@ -607,10 +665,21 @@ def read_drone_image(
     except (OSError, ValueError, SyntaxError, struct.error) as exc:
         logger.warning(f'Could not read {path.name}: {exc}')
         return None
-    xmp = read_xmp_tags(path)
+    packet = _xmp_packet(path)
+    xmp: dict[str, str] = {}
+    for name, attribute, element in _XMP_TAG.findall(packet):
+        xmp.setdefault(name, (attribute or element).strip())
+    survey: dict[str, str] = {}
+    if 'GimbalYawDegree' not in xmp:
+        for space, name, attribute, element in _XMP_SURVEY_TAG.findall(packet):
+            survey.setdefault(f'{space}:{name}', (attribute or element).strip())
 
     lat = _float(xmp.get('GpsLatitude'))
     lon = _float(xmp.get('GpsLongitude', xmp.get('GpsLongtitude')))
+    if lat is None or lon is None:
+        # Decimal degrees with more digits than the EXIF rationals keep.
+        lat = _float(survey.get('exif:GPSLatitude'))
+        lon = _float(survey.get('exif:GPSLongitude'))
     if lat is None or lon is None or (lat == 0 and lon == 0):
         lat = _dms_to_degrees(gps.get(2), gps.get(1))
         lon = _dms_to_degrees(gps.get(4), gps.get(3))
@@ -620,6 +689,10 @@ def read_drone_image(
 
     relative = _float(xmp.get('RelativeAltitude'))
     absolute = _float(xmp.get('AbsoluteAltitude'))
+    if absolute is None:
+        absolute = _float(survey.get('exif:GPSAltitude'))
+        if absolute is not None and survey.get('exif:GPSAltitudeRef') == '1':
+            absolute = -absolute
     if absolute is None:
         absolute = _float(gps.get(6))
         if absolute is not None and gps.get(5) in (1, b'\x01'):
@@ -635,12 +708,19 @@ def read_drone_image(
         if absolute is None:
             logger.warning(f'{path.name} has no altitude; skipped.')
             return None
-        elevation = absolute
+        elevation = absolute - geoid_height_m
 
     yaw = _float(xmp.get('GimbalYawDegree'))
     pitch = _float(xmp.get('GimbalPitchDegree'))
     roll = _float(xmp.get('GimbalRollDegree')) or 0.0
     pose_source = 'gimbal'
+    if yaw is None and _float(survey.get('Camera:Yaw')) is not None:
+        # Pix4D convention: pitch 0 is straight down, 90 the horizon.
+        yaw = _float(survey.get('Camera:Yaw'))
+        tilt = _float(survey.get('Camera:Pitch'))
+        pitch = None if tilt is None else tilt - 90.0
+        roll = _float(survey.get('Camera:Roll')) or 0.0
+        pose_source = 'pix4d_camera'
     if yaw is None:
         yaw = _float(xmp.get('FlightYawDegree'))
         pose_source = 'flight_yaw'
@@ -653,6 +733,7 @@ def read_drone_image(
         pitch = -90.0
     # A gimbal reported past straight down has flipped over: the lens looks
     # backward. Fold it back so pitch stays within [-90, 90].
+    pitch += pitch_offset_deg
     if pitch < -90.0:
         pitch, yaw = -180.0 - pitch, yaw + 180.0
 
@@ -660,6 +741,28 @@ def read_drone_image(
     cx = _float(xmp.get('CalibratedOpticalCenterX'))
     cy = _float(xmp.get('CalibratedOpticalCenterY'))
     captured = exif.get(0x9003) or exif.get(0x0132)
+    properties: dict[str, Any] = {
+        'pose_source': pose_source,
+        'focal_source': focal_source,
+    }
+    # Kept for repair_frame_shift: when the logger fired (GPS clock) and the
+    # fraction of a second at which the camera exposed (its own clock).
+    stamp: Any = gps.get(7)
+    try:
+        hours, minutes, seconds = (float(v) for v in stamp)
+        properties['gps_time_s'] = round(hours * 3600 + minutes * 60 + seconds, 4)
+    except (TypeError, ValueError, ZeroDivisionError):
+        pass
+    subsecond = exif.get(0x9291)  # SubsecTimeOriginal
+    if subsecond is not None and str(subsecond).strip().isdigit():
+        properties['capture_subsecond'] = float(f'0.{str(subsecond).strip()}')
+    for key, tag in (
+        ('position_accuracy_m', 'Camera:GPSXYAccuracy'),
+        ('altitude_accuracy_m', 'Camera:GPSZAccuracy'),
+    ):
+        accuracy = _float(survey.get(tag))
+        if accuracy is not None:
+            properties[key] = accuracy
     return DroneCamera(
         image_id=path.stem,
         lon=lon,
@@ -677,7 +780,7 @@ def read_drone_image(
         captured_at=str(captured) if captured else None,
         relative_altitude_m=relative,
         absolute_altitude_m=absolute,
-        properties={'pose_source': pose_source, 'focal_source': focal_source},
+        properties=properties,
     )
 
 
@@ -813,6 +916,10 @@ def read_drone_images(
     default_hfov_deg: float = DEFAULT_HFOV_DEG,
     yaw_offset_deg: float = 0.0,
     recursive: bool = True,
+    geoid_height_m: float = 0.0,
+    pitch_offset_deg: float = 0.0,
+    unique_ids: bool = True,
+    repair_shifted_poses: bool = True,
 ) -> list[DroneCamera]:
     """
     Read the camera poses of a set of drone photos.
@@ -828,6 +935,16 @@ def read_drone_images(
         default_hfov_deg: Field of view for photos without lens data.
         yaw_offset_deg: Added to every recorded yaw.
         recursive: Search sub-folders of ``source``. Defaults to ``True``.
+        geoid_height_m: See :func:`read_drone_image`.
+        pitch_offset_deg: Added to every recorded pitch.
+        unique_ids: Cameras restart their file numbering on every flight,
+            so a survey of several flights has many photos called
+            ``DSC00001``. When names repeat, the image IDs get the folder
+            path in front (``Area2A_Group1_DSC00001``) so that every photo
+            keeps its own. Defaults to ``True``.
+        repair_shifted_poses: Check that every photo carries its own pose
+            and re-pair the ones that carry a neighbor's (see
+            :func:`repair_frame_shift`). Defaults to ``True``.
 
     Returns:
         list[DroneCamera]: Cameras sorted by image name. Photos without a
@@ -859,13 +976,183 @@ def read_drone_images(
     cameras = []
     for path in paths:
         camera = read_drone_image(
-            path, altitude_source, takeoff_elevation_m, default_hfov_deg, yaw_offset_deg
+            path,
+            altitude_source,
+            takeoff_elevation_m,
+            default_hfov_deg,
+            yaw_offset_deg,
+            geoid_height_m,
+            pitch_offset_deg,
         )
         if camera is not None:
             cameras.append(camera)
     if paths and not cameras:
         logger.warning('None of the photos carried a usable camera pose.')
+    if repair_shifted_poses:
+        cameras = repair_frame_shift(cameras)
+    stems = [camera.image_id for camera in cameras]
+    if unique_ids and len(set(stems)) < len(stems):
+        base = Path(source) if isinstance(source, (str, Path)) else None
+        if base is not None and not base.is_dir():
+            base = base.parent
+        for camera in cameras:
+            assert camera.path is not None  # read from a file
+            parent = camera.path.parent
+            if base is not None and parent.is_relative_to(base):
+                parts = parent.relative_to(base).parts
+            else:
+                parts = parent.parts[-1:]
+            camera.image_id = '_'.join((*parts, camera.image_id))
     return cameras
+
+
+_POSE_FIELDS = (
+    'lon',
+    'lat',
+    'elevation_m',
+    'yaw_deg',
+    'pitch_deg',
+    'roll_deg',
+    'relative_altitude_m',
+    'absolute_altitude_m',
+)
+_POSE_PROPERTIES = (
+    'pose_source',
+    'gps_time_s',
+    'position_accuracy_m',
+    'altitude_accuracy_m',
+)
+
+
+def _phase_agreement(subseconds: np.ndarray, gps_times: np.ndarray) -> float:
+    """How constant ``subseconds - gps_times`` is modulo one second (0 to 1)."""
+    if len(subseconds) < 8:
+        return 0.0
+    phase = 2j * np.pi * ((subseconds - gps_times) % 1.0)
+    return float(abs(np.exp(phase).mean()))
+
+
+def repair_frame_shift(
+    cameras: Sequence[DroneCamera],
+    max_shift: int = 3,
+    session_gap_s: float = 60.0,
+) -> list[DroneCamera]:
+    """
+    Re-pair photos with their poses where a logger wrote them a frame off.
+
+    A PPK logger that tags the photos of a separate camera body does not
+    know which file an exposure became; it assumes. After a restart the
+    assumption can be one frame off, and every photo of that session then
+    carries the pose of the exposure before or after it: an error of one
+    photo spacing (10 m or so) along the flight line that no single photo
+    reveals.
+
+    The metadata gives it away. The logger stamps each pose with GPS time,
+    and the camera keeps the fraction of a second of its own clock at which
+    it exposed (``SubsecTimeOriginal``). The two clocks differ by a
+    constant, so for photos that carry their own pose the difference of the
+    two readings, modulo one second, is the same for a whole session. With
+    poses shifted by a frame it jumps wherever the trigger interval varies.
+    For each session (a run of photos in one folder without a gap in GPS
+    time) the shift of -``max_shift`` to ``max_shift`` frames that makes
+    the difference constant is found, and when it is not zero each photo
+    takes the pose recorded in the file that many frames away.
+
+    Nothing is changed when the photos lack either time stamp, when the
+    trigger interval is so regular that every shift fits, or when no shift
+    makes the difference constant.
+
+    Args:
+        cameras: Cameras in file order, from :func:`read_drone_image`.
+        max_shift: Largest shift considered, in frames.
+        session_gap_s: A gap in GPS time longer than this starts a new
+            session.
+
+    Returns:
+        list[DroneCamera]: The cameras, with poses re-paired in the
+        sessions that needed it. Re-paired cameras record the shift as
+        ``pose_frame_shift`` in their properties; photos at the end of
+        such a session, whose own pose was never written to any file, are
+        dropped.
+
+    Example:
+        >>> cameras = read_drone_images('flight/', repair_shifted_poses=False)
+        ... # doctest: +SKIP
+        >>> fixed = repair_frame_shift(cameras)  # doctest: +SKIP
+        >>> fixed[900].properties.get('pose_frame_shift')  # doctest: +SKIP
+        -1
+    """
+    cameras = list(cameras)
+    sessions: list[list[int]] = []
+    previous: tuple[Any, float] | None = None
+    for index, camera in enumerate(cameras):
+        time_s = camera.properties.get('gps_time_s')
+        if time_s is None or camera.properties.get('capture_subsecond') is None:
+            previous = None
+            continue
+        folder = camera.path.parent if camera.path is not None else None
+        if (
+            previous is None
+            or previous[0] != folder
+            or not 0 <= time_s - previous[1] <= session_gap_s
+        ):
+            sessions.append([])
+        sessions[-1].append(index)
+        previous = (folder, time_s)
+    dropped: set[int] = set()
+    for session in sessions:
+        subseconds = np.array(
+            [cameras[i].properties['capture_subsecond'] for i in session]
+        )
+        gps_times = np.array([cameras[i].properties['gps_time_s'] for i in session])
+        count = len(session)
+        scores = {}
+        for shift in range(-max_shift, max_shift + 1):
+            source = np.arange(count) + shift
+            valid = (source >= 0) & (source < count)
+            scores[shift] = _phase_agreement(
+                subseconds[valid], gps_times[source[valid]]
+            )
+        best = max(scores, key=lambda k: scores[k])
+        # Act only on a clear verdict: one shift fits, and staying put fits
+        # several times worse (with a regular trigger every shift fits).
+        misfit, misfit_unshifted = 1.0 - scores[best], 1.0 - scores[0]
+        if (
+            best == 0
+            or scores[best] < 0.97
+            or misfit_unshifted < 0.02
+            or misfit_unshifted < 5.0 * misfit
+        ):
+            continue
+        poses = [
+            (
+                {name: getattr(cameras[i], name) for name in _POSE_FIELDS},
+                {
+                    name: cameras[i].properties[name]
+                    for name in _POSE_PROPERTIES
+                    if name in cameras[i].properties
+                },
+            )
+            for i in session
+        ]
+        for position, index in enumerate(session):
+            origin = position + best
+            if not 0 <= origin < count:
+                dropped.add(index)
+                continue
+            fields, properties = poses[origin]
+            camera = cameras[index]
+            for name, value in fields.items():
+                setattr(camera, name, value)
+            camera.properties.update(properties)
+            camera.properties['pose_frame_shift'] = best
+        first, last = cameras[session[0]], cameras[session[-1]]
+        logger.warning(
+            f'Photos {first.image_id} to {last.image_id} carried the pose of the '
+            f'photo {abs(best)} frame(s) {"before" if best > 0 else "after"} them; '
+            f're-paired {count - abs(best)} photos with their own poses.'
+        )
+    return [camera for index, camera in enumerate(cameras) if index not in dropped]
 
 
 # ------------------------------------------------------------------ writing

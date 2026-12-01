@@ -51,7 +51,8 @@ for every building":
 - Fetch imagery when you have none. It stitches Bing or Google basemaps into
   GeoTIFFs and finds the Google Street View or Mapillary panoramas that
   actually show each asset, skipping views blocked by a neighbor. From a
-  drone flight it picks the few photos that show the most of each building.
+  drone flight it picks the photos that together show every side of each
+  building.
 - Build the inventory when you have none. SAM 3 finds buildings, roads or
   trees in a raster from a text prompt, and a Mapillary survey yields
   vehicles, poles and houses from the detections Mapillary already
@@ -139,6 +140,7 @@ use its own DOI, listed under *Versions* on the
    examples/vehicle_detection_from_street
    examples/building_footprints_from_street
    examples/building_inference_from_drone
+   examples/building_views_from_oblique_survey
    examples/building_footprints_from_bing
    examples/road_centerlines
    examples/single_image_inference

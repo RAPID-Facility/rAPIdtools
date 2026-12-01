@@ -9,6 +9,7 @@ import threading
 import numpy as np
 import pytest
 from PIL import Image
+from shapely.affinity import rotate
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box
 
 from rapidtools.core import PhysicalAsset, PhysicalAssetCollection
@@ -24,9 +25,11 @@ from rapidtools.processing.drone_views import (
     AssetViewSet,
     blocked_rays,
     estimate_image_shift,
+    footprint_orientation,
     footprint_polygon,
     select_views,
     surface_patches,
+    surface_resolution,
     view_quality,
 )
 from rapidtools.processing.street_localization import local_projection
@@ -168,13 +171,52 @@ def _arrays(cameras):
 def test_a_camera_sees_only_the_walls_facing_it():
     patches = surface_patches(HOUSE, 0.0, 6.0)
     east_camera = camera_at('east', 60.0, 0.0, 20.0)
-    quality, in_frame = view_quality(*_arrays([east_camera]), patches)
+    quality, in_frame = view_quality(
+        *_arrays([east_camera]), patches, target_px_per_m=45.0
+    )
     sides = patches.side_of_patch()
     assert in_frame.all()
     assert quality[0, sides == 1].min() > 0.9  # east wall, square on
     assert quality[0, sides == 3].max() == 0.0  # west wall faces away
     assert quality[0, sides == 0].max() == 0.0  # north wall is edge-on
     assert 0.0 < quality[0, sides == -1].max() < 0.5  # roof at a grazing angle
+
+
+def test_surface_resolution_is_pixels_per_meter_in_the_coarser_direction():
+    patches = surface_patches(HOUSE, 0.0, 6.0)
+    roof = patches.is_roof
+    overhead = camera_at('overhead', 0.01, 0.0, 66.0, target=(0.0, 0.0, 6.0))
+    resolution, _ = surface_resolution(*_arrays([overhead]), patches)
+    # 3000 px focal length, 60 m above the roof: 50 px/m straight on.
+    assert resolution[0, roof].max() == pytest.approx(50.0, rel=0.02)
+    assert resolution[0, ~roof].max() == 0.0
+    # 45 degrees off the roof normal at the same distance: cos(45) of that...
+    slanted = camera_at('slanted', 42.43, 0.0, 48.43, target=(0.0, 0.0, 6.0))
+    tilted, _ = surface_resolution(*_arrays([slanted]), patches)
+    assert tilted[0, roof].mean() == pytest.approx(50.0 * 0.7071, rel=0.05)
+    # ...or its square root when views are ranked by pixel count instead.
+    counted, _ = surface_resolution(*_arrays([slanted]), patches, foreshortening=0.5)
+    assert counted[0, roof].mean() == pytest.approx(50.0 * 0.7071**0.5, rel=0.05)
+
+
+def test_sides_follow_the_footprint_and_weigh_the_same():
+    turned = rotate(box(-10, -3, 10, 3), -40, origin=(0, 0))  # 40 deg clockwise
+    patches = surface_patches(turned, 0.0, 6.0)
+    assert patches.orientation_deg == pytest.approx(40.0, abs=0.01)
+    assert footprint_orientation(box(0, 0, 8, 5)) == 0.0
+    sides = patches.side_of_patch()
+    # Each wall is one side, although two of them face within 5 degrees of
+    # a compass diagonal, where fixed sectors would split a jittery outline.
+    for wall in range(4):
+        assert len(set(sides[patches.wall == wall].tolist())) == 1
+    assert sorted(set(patches.side_of_wall().tolist())) == [0, 1, 2, 3]
+    balanced = patches.side_weights(roof_weight=2.0)
+    totals = [float(balanced[sides == side].sum()) for side in (-1, 0, 1, 2, 3)]
+    assert totals == pytest.approx([2.0, 1.0, 1.0, 1.0, 1.0])
+    # Area weights let the long sides and the roof dominate instead.
+    areas = [float(patches.weights[sides == side].sum()) for side in (0, 1)]
+    assert max(areas) > 3 * min(areas)
+    assert len(patches.without(patches.is_roof).points) == int((~patches.is_roof).sum())
 
 
 def test_quality_falls_with_distance_and_frame():
@@ -267,10 +309,15 @@ def test_ring_flight_covers_all_four_sides_and_the_roof():
     selector = DroneViewSelector(ring_of_cameras(), max_views=4)
     view_set = selector.select([building('house', HOUSE)])['house']
     assert 2 <= len(view_set.views) <= 4
-    assert view_set.coverage > 0.85 and view_set.seen_fraction == 1.0
+    assert view_set.coverage > 0.6 and view_set.seen_fraction == 1.0
     assert set(view_set.coverage_by_side) == {'roof', 'north', 'east', 'south', 'west'}
-    assert min(view_set.coverage_by_side.values()) > 0.7
+    assert min(view_set.coverage_by_side.values()) > 0.5
     assert view_set.unseen_walls == []
+    # Full quality is the finest resolution the flight has at the house
+    # (the overhead photo: 3000 px over 77 m), and sides report pixels.
+    assert view_set.target_px_per_m == pytest.approx(39.0, abs=1.0)
+    assert view_set.resolution_by_side['roof'] == pytest.approx(39.0, abs=1.0)
+    assert 15 < view_set.resolution_by_side['north'] < 39
     # The first two views look from opposite corners, each adding new sides.
     first, second = view_set.views[:2]
     separation = abs((first.azimuth_deg - second.azimuth_deg + 180) % 360 - 180)
@@ -281,8 +328,50 @@ def test_ring_flight_covers_all_four_sides_and_the_roof():
     assert first.frame_fraction == 1.0 and first.distance_m == pytest.approx(76, abs=2)
     assert len(first.outline) >= 4 and first.bbox[2] > first.bbox[0]
     # Consecutive frames 15 degrees apart are never both chosen.
-    azimuths = sorted(v.azimuth_deg for v in view_set.views)
+    azimuths = sorted(v.azimuth_deg for v in view_set.views if v.elevation_deg < 80)
     assert min(b - a for a, b in itertools.pairwise(azimuths)) > 30
+
+
+def test_views_are_added_until_the_set_shows_what_the_flight_shows():
+    house = building('house', HOUSE)
+    full = DroneViewSelector(ring_of_cameras()).select([house])['house']
+    # No view budget: the set grows until it holds 95% of what all 25
+    # photos together show, here every wall seen square on.
+    assert 5 <= len(full.views) <= 9
+    assert full.coverage >= 0.95 * full.flight_coverage > 0.7
+    assert full.flight_seen_fraction == full.seen_fraction == 1.0
+    assert min(full.coverage_by_side.values()) > 0.75
+    capped = DroneViewSelector(ring_of_cameras(), max_views=2).select([house])
+    assert len(capped['house'].views) == 2
+    assert capped['house'].coverage < full.coverage
+    assert capped['house'].flight_coverage == full.flight_coverage
+    loose = DroneViewSelector(ring_of_cameras(), completeness=0.6).select([house])
+    assert len(loose['house'].views) < len(full.views)
+    # A fixed resolution target says when a view is good enough: at 10 px/m
+    # every photo of this flight is, and two opposite corners show it all.
+    enough = DroneViewSelector(ring_of_cameras(), target_px_per_m=10.0)
+    assert 2 <= len(enough.select([house])['house'].views) <= 4
+    # Area weights instead of equal sides: the roof counts for more.
+    by_area = DroneViewSelector(ring_of_cameras(), balance_sides=False)
+    assert by_area.select([house])['house'].coverage > full.coverage
+    with pytest.raises(ValueError, match='completeness'):
+        DroneViewSelector([], completeness=0.0)
+    with pytest.raises(ValueError, match='target_px_per_m'):
+        DroneViewSelector([], target_px_per_m=0.0)
+
+
+def test_party_walls_are_not_part_of_the_exterior():
+    house = building('house', HOUSE)
+    garage = building('garage', box(5, -4, 9, 4), height=6.0)  # shares the east wall
+    alone = DroneViewSelector(ring_of_cameras()).select([house])['house']
+    joined = DroneViewSelector(ring_of_cameras()).select([house, garage])['house']
+    assert 'east' in alone.coverage_by_side
+    assert 'east' not in joined.coverage_by_side  # no exterior wall on that side
+    assert joined.unseen_walls == [] and joined.seen_fraction == 1.0
+    # A lower lean-to covers only the bottom of the wall; the top still counts.
+    shed = building('shed', box(5, -4, 9, 4), height=2.0)
+    partly = DroneViewSelector(ring_of_cameras()).select([house, shed])['house']
+    assert 'east' in partly.coverage_by_side
 
 
 def test_one_sided_flight_reports_the_unseen_walls():
@@ -291,7 +380,7 @@ def test_one_sided_flight_reports_the_unseen_walls():
     ]
     selector = DroneViewSelector(cameras)
     view_set = selector.select([building('house', HOUSE)])['house']
-    assert view_set.coverage_by_side['south'] > 0.9
+    assert view_set.coverage_by_side['south'] > 0.75
     assert view_set.coverage_by_side['north'] == 0.0
     north = [w for w in view_set.unseen_walls if w['side'] == 'north']
     assert len(north) == 1 and north[0]['length_m'] == pytest.approx(10.0, abs=0.1)
@@ -325,19 +414,27 @@ def test_tall_neighbor_changes_which_views_are_chosen():
     assert blocked['house'].coverage == pytest.approx(shaded.coverage)
 
 
-def test_clipped_views_are_penalized():
+def test_whole_views_are_preferred_and_clipped_ones_still_count():
     centered = camera_at('centered', 60.0, 0.0, 20.0, focal=3000.0)
     # Same spot, aimed so the house is cut by the frame edge:
     clipped = camera_at('clipped', 60.0, 0.0, 20.0, target=(0.0, 40.0, 3.0))
     selector = DroneViewSelector([clipped, centered], max_views=1)
     view = selector.select([building('house', HOUSE)])['house'].views[0]
     assert view.camera.image_id == 'centered' and view.frame_fraction == 1.0
+    # The preference decides the order of the picks, not what a photo is
+    # credited with: alone, the clipped photo counts for all it shows.
     alone = DroneViewSelector([clipped], max_views=1, clip_penalty=1.0)
     free = DroneViewSelector([clipped], max_views=1, clip_penalty=0.0)
-    penalized = alone.select([building('house', HOUSE)])['house']
-    unpenalized = free.select([building('house', HOUSE)])['house']
-    assert 0 < penalized.views[0].frame_fraction < 1
-    assert penalized.coverage < unpenalized.coverage
+    preferred = alone.select([building('house', HOUSE)])['house']
+    indifferent = free.select([building('house', HOUSE)])['house']
+    assert 0 < preferred.views[0].frame_fraction < 1
+    assert preferred.coverage == indifferent.coverage > 0
+    # select_views: a preferred view goes first, a unique one is still taken.
+    quality = np.array([[0.9, 0.0], [1.0, 0.0], [0.0, 0.3]])
+    order, gains, _ = select_views(
+        quality, np.ones(2), None, 0.0, preference=np.array([1.0, 0.5, 0.2])
+    )
+    assert order[0] == 0 and 2 in order and gains[0] == pytest.approx(0.45)
 
 
 def test_roof_weight_steers_the_first_view():
@@ -411,6 +508,10 @@ def test_candidate_cap_keeps_every_viewing_direction():
     assert a.n_candidates == b.n_candidates == 181
     assert a.coverage == pytest.approx(b.coverage, abs=0.03)
     assert min(a.coverage_by_side.values()) > 0.7
+    # The shortlist keeps each side's best photos, not just the best overall.
+    assert min(a.coverage_by_side.values()) == pytest.approx(
+        min(b.coverage_by_side.values()), abs=0.03
+    )
 
 
 def test_point_assets_get_a_slim_prism():
@@ -418,7 +519,8 @@ def test_point_assets_get_a_slim_prism():
         id='pole', geometry=Point(LON0, LAT0), attributes={'height': 10}
     )
     view_set = DroneViewSelector(ring_of_cameras(radius=25, height=20)).select([pole])
-    assert view_set['pole'].coverage > 0.8 and view_set['pole'].height_m == 10
+    assert view_set['pole'].coverage > 0.6 and view_set['pole'].height_m == 10
+    assert view_set['pole'].seen_fraction == 1.0
 
 
 def test_cancellation_stops_selection():
@@ -463,9 +565,14 @@ def test_extractor_attaches_crops_and_coverage(flight):
     images = list(house.image_assets)
     assert 2 <= len(images) <= 3 == extractor.selector.max_views
     assert house.attributes['n_drone_views'] == len(images)
-    assert house.attributes['drone_view_coverage'] > 0.8
+    assert house.attributes['drone_view_coverage'] > 0.7
+    assert (
+        house.attributes['drone_flight_coverage']
+        >= house.attributes['drone_view_coverage']
+    )
     assert house.attributes['drone_unseen_sides'] == []
     assert house.attributes['drone_coverage_roof'] > 0.5
+    assert 0 < house.attributes['drone_px_per_m_north'] <= 3.0
     assert house.attributes['drone_candidate_photos'] == 9
     first = images[0]
     assert first.path.exists() and first.path.parent == (folder / 'crops').resolve()
@@ -473,6 +580,7 @@ def test_extractor_attaches_crops_and_coverage(flight):
     assert properties['source'] == 'drone' and properties['view_rank'] == 1
     assert properties['image_id'] in {c.image_id for c in cameras}
     assert properties['coverage_gain'] >= images[1].properties['coverage_gain']
+    assert properties['resolution_px_per_m'] > 0
     assert set(properties['shows']) <= {'roof', 'north', 'east', 'south', 'west'}
     left, top, right, bottom = properties['crop_box']
     with Image.open(first.path) as crop:

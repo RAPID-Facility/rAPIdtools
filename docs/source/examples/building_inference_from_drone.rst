@@ -112,6 +112,12 @@ wall of the building is seen for 70% of the buildings; with the four nearest
 photos, only for 13%. The nearest photo is a poor choice because the nearest
 camera is usually almost overhead, and it sees the roof and nothing else.
 
+These figures were measured with the score the selection used when the
+example was written, which counted surface by area. The selection now
+scores views by the resolution they give on each surface and counts every
+side the same (:doc:`../user_guide/drone_imagery`), so a rerun gives
+different numbers; the comparison between the three ways of choosing holds.
+
 What the model reports
 ----------------------
 

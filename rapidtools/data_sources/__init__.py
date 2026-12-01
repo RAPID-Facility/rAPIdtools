@@ -59,6 +59,8 @@ from .drone_images import (
     read_drone_image,
     read_drone_images,
     read_pose_table,
+    read_survey_xmp_tags,
+    repair_frame_shift,
     write_pose_metadata,
 )
 from .google_aerial_image_extractor import GoogleAerialImageExtractor
@@ -66,6 +68,7 @@ from .google_streetview import GoogleStreetViewClient, StreetViewPanorama
 from .mapillary_client import MapillaryClient
 from .mapillary_labels import MapillaryLabels
 from .orthomosaic_reader import OrthomosaicReader
+from .terrain import TerrainModel, geoid_height
 from .tile_utils import TileUtils
 
 # Explicitly define the public API of this module.
@@ -78,9 +81,13 @@ __all__ = [
     'MapillaryLabels',
     'OrthomosaicReader',
     'StreetViewPanorama',
+    'TerrainModel',
     'TileUtils',
+    'geoid_height',
     'read_drone_image',
     'read_drone_images',
     'read_pose_table',
+    'read_survey_xmp_tags',
+    'repair_frame_shift',
     'write_pose_metadata',
 ]

@@ -35,41 +35,46 @@
 # Barbaros Cetiner
 #
 # Last updated:
-# 11-12-2026
+# 12-01-2026
 
 """
-Choosing the drone photos that show the most of each asset.
+Choosing the drone photos that show all of each asset.
 
 A drone flight photographs every building dozens of times, mostly badly:
 clipped by the frame, hidden behind a neighbor, seen end-on, or the same
 side over and over. Sending all of them to a vision-language model is slow
 and dilutes the evidence; sending the nearest one misses the sides it does
-not show. This module picks, for every asset, the few photos that together
-show as much of its surface as the flight captured.
+not show. This module picks, for every asset, the photos that together show
+its whole exterior at the best resolution the flight offers.
 
 The method:
 
 1. **Surface model.** The footprint is extruded to a prism and its surface
    is sampled into patches: wall patches along every edge at a few heights,
-   and roof patches (:func:`surface_patches`).
-2. **Visibility.** For every photo and every patch, a quality between 0 and
-   1 says how well the photo shows the patch: 0 when the patch is outside
-   the frame, faces away, or is hidden behind the asset itself or a
-   neighboring prism (rays are cast against the extruded footprints around
-   it); otherwise the product of an incidence term (how squarely the patch
-   is seen) and a resolution term (pixels per meter against a target)
-   (:func:`view_quality`).
+   and roof patches (:func:`surface_patches`). Walls are grouped into the
+   four sides of the asset, following the footprint's own axes.
+2. **Resolution.** For every photo and every patch, the pixels per meter
+   the photo resolves on the patch's surface in its coarser direction:
+   ``focal length / distance``, times the cosine of the angle the surface
+   is seen at. It is zero when the patch is outside the frame, faces away,
+   or is hidden behind the asset itself or a neighboring prism (rays are
+   cast against the extruded footprints around it)
+   (:func:`surface_resolution`). A view's quality on a patch is that
+   resolution as a share of a target, by default the finest resolution any
+   photo of the flight has at the asset.
 3. **Selection.** The view set maximizes ``sum over patches of the best
-   quality any chosen photo gives it``. That objective is monotone
+   quality any chosen photo gives it``, with the roof and every side
+   counting the same whatever their area. That objective is monotone
    submodular, so adding photos greedily is guaranteed to reach at least
    63% of the best possible set of the same size, and in practice lands
    within a few percent. A photo that repeats what is already covered gains
    nothing and is never picked, so near-duplicate frames drop out without a
-   separate rule (:func:`select_views`).
-4. **Reporting.** What remains unseen is reported per asset (coverage of the
-   roof and of the walls facing north, east, south and west) and as wall
-   segments with a suggested camera position, so a pilot knows where to fly
-   next (:meth:`DroneViewSelector.coverage_gaps`).
+   separate rule. Photos are added until the set shows nearly everything
+   the whole flight shows of the asset (:func:`select_views`).
+4. **Reporting.** What the set shows is reported per asset (coverage and
+   pixels per meter on the roof and on each side), and what remains unseen
+   as wall segments with a suggested camera position, so a pilot knows
+   where to fly next (:meth:`DroneViewSelector.coverage_gaps`).
 
 :class:`DroneImageExtractor` wraps this as a pipeline step that crops the
 chosen photos around each asset and attaches the crops, so
@@ -79,11 +84,11 @@ Example:
     >>> from rapidtools.data_sources import read_drone_images
     >>> from rapidtools.processing import DroneImageExtractor
     >>> extractor = DroneImageExtractor(
-    ...     read_drone_images('flight_01/'), save_directory='crops', max_views=4
+    ...     read_drone_images('flight_01/'), save_directory='crops'
     ... )  # doctest: +SKIP
     >>> buildings = extractor(buildings)  # doctest: +SKIP
-    >>> buildings[0].attributes['drone_view_coverage']  # doctest: +SKIP
-    0.83
+    >>> buildings[0].attributes['drone_px_per_m_south']  # doctest: +SKIP
+    58.2
 """
 
 from __future__ import annotations
@@ -129,6 +134,9 @@ STORY_HEIGHT_M = 3.0
 #: Patch points sit this far off the surface so a ray to a patch does not
 #: graze the wall or roof the patch lies on.
 SURFACE_OFFSET_M = 0.03
+#: A wall patch with another prism this close in front of it is a party
+#: wall (an attached garage, the next unit of a row house), not exterior.
+PARTY_WALL_GAP_M = 0.4
 
 GroundElevation = float | str | Callable[[float, float], float]
 
@@ -151,6 +159,10 @@ class SurfacePatches:
         polygon: The footprint in local meters.
         base: Elevation of the wall bases.
         top: Elevation of the roof.
+        orientation_deg: Rotation of the footprint's main axes from the
+            compass axes, between -45 and 45 degrees. The four sides of
+            the asset face ``orientation_deg``, ``orientation_deg + 90``
+            and so on, and are named after the nearest compass direction.
 
     Example:
         >>> from shapely.geometry import box
@@ -170,19 +182,85 @@ class SurfacePatches:
     polygon: Polygon
     base: float
     top: float
+    orientation_deg: float = 0.0
 
     @property
     def is_roof(self) -> np.ndarray:
         """Boolean mask of the roof patches."""
         return self.wall < 0
 
+    def side_of_wall(self) -> np.ndarray:
+        """
+        Index into :data:`SIDES` of the side each wall belongs to.
+
+        Walls are grouped by the footprint's own axes rather than by fixed
+        compass sectors, so the two halves of a facade that faces
+        north-east do not end up on different sides.
+        """
+        turned = self.wall_azimuth - self.orientation_deg
+        return (np.floor((turned + 45.0) / 90.0).astype(int)) % 4
+
     def side_of_patch(self) -> np.ndarray:
-        """Sector index into :data:`SIDES` per patch, ``-1`` for the roof."""
+        """Index into :data:`SIDES` per patch, ``-1`` for the roof."""
         sides = np.full(len(self.wall), -1, dtype=int)
         mask = ~self.is_roof
-        azimuth = self.wall_azimuth[self.wall[mask]]
-        sides[mask] = (np.floor((azimuth + 45.0) / 90.0).astype(int)) % 4
+        sides[mask] = self.side_of_wall()[self.wall[mask]]
         return sides
+
+    def without(self, hidden: np.ndarray) -> SurfacePatches:
+        """
+        The same surface with some patches left out.
+
+        Args:
+            hidden: Boolean mask of the patches to drop.
+
+        Example:
+            >>> from shapely.geometry import box
+            >>> patches = surface_patches(box(0, 0, 4, 4), 0.0, 3.0, wall_levels=1)
+            >>> len(patches.without(patches.is_roof).points)
+            8
+        """
+        keep = ~np.asarray(hidden, dtype=bool)
+        return SurfacePatches(
+            points=self.points[keep],
+            normals=self.normals[keep],
+            weights=self.weights[keep],
+            wall=self.wall[keep],
+            walls=self.walls,
+            wall_azimuth=self.wall_azimuth,
+            polygon=self.polygon,
+            base=self.base,
+            top=self.top,
+            orientation_deg=self.orientation_deg,
+        )
+
+    def side_weights(self, roof_weight: float = 1.0) -> np.ndarray:
+        """
+        Patch weights that make every side of the asset count the same.
+
+        With area weights a long facade outweighs a short gable end, and a
+        large roof outweighs all walls together, so a view set chosen by
+        area can leave a whole side out and still score well. Here the
+        patches of each side present (and of the roof) are rescaled to a
+        total of one, the roof to ``roof_weight``.
+
+        Example:
+            >>> from shapely.geometry import box
+            >>> patches = surface_patches(box(0, 0, 20, 5), 0.0, 6.0)
+            >>> weights = patches.side_weights()
+            >>> sides = patches.side_of_patch()
+            >>> [round(float(weights[sides == s].sum()), 6) for s in (-1, 0, 1)]
+            [1.0, 1.0, 1.0]
+        """
+        sides = self.side_of_patch()
+        balanced = np.zeros(len(self.weights))
+        for side in range(-1, len(SIDES)):
+            mask = sides == side
+            total = float(self.weights[mask].sum())
+            if total > 0:
+                share = roof_weight if side < 0 else 1.0
+                balanced[mask] = self.weights[mask] / total * share
+        return balanced
 
 
 @dataclass
@@ -198,7 +276,9 @@ class SelectedView:
         azimuth_deg: Compass direction from the asset to the camera.
         elevation_deg: Angle of the camera above the asset's horizon.
         distance_m: Distance from the camera to the asset.
-        shows: What the photo contributes: ``'roof'`` and wall sectors.
+        resolution_px_per_m: Pixels per meter the photo resolves at the
+            asset's distance, on a surface facing the camera.
+        shows: What the photo contributes: ``'roof'`` and wall sides.
         frame_fraction: Share of the asset inside the frame.
         bbox: Pixel box ``(left, top, right, bottom)`` of the projected
             prism, unclipped.
@@ -215,6 +295,7 @@ class SelectedView:
     frame_fraction: float
     bbox: tuple[float, float, float, float]
     outline: list[tuple[float, float]]
+    resolution_px_per_m: float = 0.0
 
 
 @dataclass
@@ -225,12 +306,26 @@ class AssetViewSet:
     Attributes:
         asset_id: The asset.
         views: Chosen photos, most informative first.
-        coverage: Quality-weighted share of the surface the set shows.
-        seen_fraction: Share of the surface seen at all (quality above the
-            selector's ``seen_threshold``).
+        coverage: How well the set shows the asset, between 0 and 1: the
+            quality reached on each patch, averaged over the sides (or over
+            the surface area when the selector does not balance sides).
+        seen_fraction: Share of the surface area seen at all (quality
+            above the selector's ``seen_threshold``).
         coverage_by_side: Coverage of the ``'roof'`` and of the walls facing
             ``'north'``, ``'east'``, ``'south'`` and ``'west'``; a side the
-            footprint has no wall on is absent.
+            footprint has no wall on is absent. Sides follow the
+            footprint's own axes and carry the name of the nearest compass
+            direction.
+        resolution_by_side: Pixels per meter of surface the set puts on
+            each of those sides, averaged over the side's area (unseen
+            parts count as zero).
+        target_px_per_m: Surface resolution that counts as full quality
+            for this asset.
+        flight_coverage: The coverage every photo of the flight together
+            would give. ``coverage / flight_coverage`` is how much of what
+            the flight captured made it into the set.
+        flight_seen_fraction: Share of the surface area any photo of the
+            flight sees; the ceiling of ``seen_fraction``.
         unseen_walls: Walls no chosen photo shows, each a dict with
             ``wall`` (index), ``facing_deg``, ``length_m``, ``coverage``,
             ``line`` (two ``(lon, lat)`` points) and ``viewpoint`` (a
@@ -246,6 +341,10 @@ class AssetViewSet:
     coverage: float = 0.0
     seen_fraction: float = 0.0
     coverage_by_side: dict[str, float] = field(default_factory=dict)
+    resolution_by_side: dict[str, float] = field(default_factory=dict)
+    target_px_per_m: float = 0.0
+    flight_coverage: float = 0.0
+    flight_seen_fraction: float = 0.0
     unseen_walls: list[dict[str, Any]] = field(default_factory=list)
     n_candidates: int = 0
     height_m: float = 0.0
@@ -320,6 +419,42 @@ def footprint_polygon(
         if simpler.geom_type == 'Polygon' and not simpler.is_empty:
             local = simpler
     return orient(Polygon(local.exterior), 1.0)
+
+
+def footprint_orientation(polygon: Polygon) -> float:
+    """
+    Rotation of a footprint's main axes from the compass axes.
+
+    The direction most of the outline runs along (edge lengths vote, with
+    directions folded onto a quarter turn because a rectangle's sides are
+    90 degrees apart).
+
+    Args:
+        polygon: Footprint in local meters.
+
+    Returns:
+        float: Degrees clockwise from north, between -45 and 45.
+
+    Example:
+        >>> from shapely.affinity import rotate
+        >>> from shapely.geometry import box
+        >>> footprint_orientation(box(0, 0, 10, 6))
+        0.0
+        >>> round(footprint_orientation(rotate(box(0, 0, 10, 6), -30)), 1)
+        30.0
+    """
+    ring = np.asarray(polygon.exterior.coords)[:, :2]
+    edges = np.diff(ring, axis=0)
+    lengths = np.hypot(edges[:, 0], edges[:, 1])
+    if not lengths.sum():
+        return 0.0
+    azimuths = np.arctan2(edges[:, 0], edges[:, 1])
+    # Four-fold symmetry: average the unit vectors of four times the angle.
+    mean = np.arctan2(
+        (lengths * np.sin(4 * azimuths)).sum(), (lengths * np.cos(4 * azimuths)).sum()
+    )
+    angle = float(np.degrees(mean) / 4.0)
+    return round(angle, 6) + 0.0
 
 
 def surface_patches(
@@ -408,6 +543,7 @@ def surface_patches(
         polygon=polygon,
         base=float(base),
         top=float(base) + height,
+        orientation_deg=footprint_orientation(polygon),
     )
 
 
@@ -486,12 +622,15 @@ def view_quality(
     occluder_edges: np.ndarray | None = None,
     occluder_tops: np.ndarray | None = None,
     target_px_per_m: float = 15.0,
-    full_incidence_deg: float = 45.0,
     max_incidence_deg: float = 85.0,
     edge_margin: float = 0.02,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     How well each camera shows each surface patch.
+
+    The quality of a view of a patch is the resolution it gives on the
+    patch's surface, as a share of ``target_px_per_m`` (see
+    :func:`surface_resolution`).
 
     Args:
         positions: ``C x 3`` camera centers in local meters.
@@ -503,10 +642,8 @@ def view_quality(
         occluder_edges: ``E x 4`` footprint edges of everything that can
             hide the asset, its own included.
         occluder_tops: ``E`` top elevations of those prisms.
-        target_px_per_m: Resolution at which a patch counts as fully
-            resolved; coarser views score proportionally less.
-        full_incidence_deg: Patches seen within this angle of their normal
-            get full credit; credit then falls with the cosine.
+        target_px_per_m: Surface resolution at which a patch counts as
+            fully resolved; coarser views score proportionally less.
         max_incidence_deg: Patches seen more obliquely than this do not
             count as seen.
         edge_margin: Width of the border strip, as a fraction of the shorter
@@ -531,6 +668,91 @@ def view_quality(
         True
         >>> float(quality[0, ~patches.is_roof].max())  # and no wall
         0.0
+    """
+    resolution, in_frame = surface_resolution(
+        positions,
+        rotations,
+        focal_px,
+        sizes,
+        centers,
+        patches,
+        occluder_edges,
+        occluder_tops,
+        max_incidence_deg,
+        edge_margin,
+    )
+    return np.clip(resolution / target_px_per_m, 0.0, 1.0), in_frame
+
+
+def surface_resolution(
+    positions: np.ndarray,
+    rotations: np.ndarray,
+    focal_px: np.ndarray,
+    sizes: np.ndarray,
+    centers: np.ndarray,
+    patches: SurfacePatches,
+    occluder_edges: np.ndarray | None = None,
+    occluder_tops: np.ndarray | None = None,
+    max_incidence_deg: float = 85.0,
+    edge_margin: float = 0.02,
+    foreshortening: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Pixels each camera puts on each surface patch, per meter of surface.
+
+    A photo resolves ``focal length / distance`` pixels per meter on a
+    surface that faces the camera. Seen at an angle the surface is
+    foreshortened in one direction, where the resolution drops by the
+    cosine of the angle from the surface normal. That coarser direction
+    decides what detail can be made out (a window seen at a grazing angle
+    is many pixels wide and very few tall), so the value returned is
+    ``focal / distance * cosine``: the pixels per meter the photo resolves
+    on the patch in every direction. It is zero for patches outside the
+    frame, facing away, seen more obliquely than ``max_incidence_deg``, or
+    hidden behind a prism.
+
+    For a camera at a fixed height above a wall this peaks when the wall is
+    seen 45 degrees off straight down: closer in the wall is too
+    foreshortened, further out it is too far away.
+
+    Args:
+        positions: ``C x 3`` camera centers in local meters.
+        rotations: ``C x 3 x 3`` world-to-camera rotations.
+        focal_px: ``C`` focal lengths in pixels.
+        sizes: ``C x 2`` image sizes ``(width, height)``.
+        centers: ``C x 2`` principal points.
+        patches: Surface samples of one asset.
+        occluder_edges: ``E x 4`` footprint edges of everything that can
+            hide the asset, its own included.
+        occluder_tops: ``E`` top elevations of those prisms.
+        max_incidence_deg: Patches seen more obliquely than this do not
+            count as seen.
+        edge_margin: Width of the border strip, as a fraction of the shorter
+            image side, in which a patch counts as outside the frame.
+        foreshortening: Exponent on the cosine. ``1`` (default) gives the
+            resolution in the coarser direction, as described; ``0.5``
+            gives the side of a square holding the pixels that land on a
+            square meter of the patch, which ranks views by pixel count
+            and favors steeper views of walls (the peak moves to 35
+            degrees off straight down).
+
+    Returns:
+        tuple[numpy.ndarray, numpy.ndarray]: ``C x P`` surface resolutions
+        in pixels per meter and the ``C x P`` boolean mask of patches
+        inside the frame (whether or not they face the camera).
+
+    Example:
+        >>> import numpy as np
+        >>> from shapely.geometry import box
+        >>> patches = surface_patches(box(-5, -5, 5, 5), 0.0, 6.0)
+        >>> resolution, _ = surface_resolution(
+        ...     np.array([[0.0, 0.0, 56.0]]),
+        ...     np.array([[[1.0, 0, 0], [0, -1, 0], [0, 0, -1]]]),
+        ...     np.array([1500.0]), np.array([[2000, 1500]]), np.array([[1000, 750]]),
+        ...     patches,
+        ... )
+        >>> round(float(resolution[0, patches.is_roof].max()))  # 1500 px / 50 m
+        30
     """
     positions = np.asarray(positions, dtype=float).reshape(-1, 3)
     points = patches.points + SURFACE_OFFSET_M * patches.normals
@@ -564,32 +786,34 @@ def view_quality(
             positions[cams], points[pts], occluder_edges, occluder_tops
         )
         visible[cams[hidden], pts[hidden]] = False
-    incidence = np.clip(cosine / math.cos(math.radians(full_incidence_deg)), 0.0, 1.0)
-    resolution = np.clip(focal_px[:, None] / safe / target_px_per_m, 0.0, 1.0)
-    return np.where(visible, incidence * resolution, 0.0), in_frame
+    resolution = focal_px[:, None] / safe * np.clip(cosine, 0.0, 1.0) ** foreshortening
+    return np.where(visible, resolution, 0.0), in_frame
 
 
 # ---------------------------------------------------------------- selection
 def select_views(
     quality: np.ndarray,
     weights: np.ndarray,
-    max_views: int = 4,
+    max_views: int | None = 4,
     min_gain: float = 0.03,
     directions: np.ndarray | None = None,
     diversity: float = 0.15,
+    completeness: float | None = None,
+    preference: np.ndarray | None = None,
 ) -> tuple[list[int], list[float], np.ndarray]:
     """
     Greedily pick the views that together show the most.
 
     Maximizes ``sum_p weights[p] * max_i quality[i, p]`` over the chosen
     views ``i``. Each round adds the view with the largest gain over what
-    is already covered and stops when ``max_views`` are chosen or the best
-    remaining gain is under ``min_gain`` of the whole surface.
+    is already covered. It stops when ``max_views`` are chosen, when the
+    set shows ``completeness`` of what all the views together show, or when
+    the best remaining gain is under ``min_gain`` of the whole surface.
 
     Args:
         quality: ``C x P`` view-by-patch qualities.
         weights: ``P`` patch weights.
-        max_views: Largest set to return.
+        max_views: Largest set to return; ``None`` for no limit.
         min_gain: Smallest share of the surface a further view must add.
         directions: Optional ``C x 3`` unit vectors from the asset to each
             camera. When given, a candidate's gain is scaled by up to
@@ -597,6 +821,14 @@ def select_views(
             views already chosen, which breaks near-ties in favor of a new
             vantage point.
         diversity: Strength of that preference; ``0`` disables it.
+        completeness: Stop once the set reaches this share of the coverage
+            all the views together would give (``0.95`` keeps adding views
+            until 95% of what the flight shows is in the set). ``None``
+            leaves the stopping to ``max_views`` and ``min_gain``.
+        preference: Optional ``C`` multipliers on the gain of each view
+            when candidates are ranked (a view that cuts the asset off can
+            be ranked lower this way). They change the order of the picks,
+            not the coverage the picks are credited with.
 
     Returns:
         tuple[list[int], list[float], numpy.ndarray]: Indices of the chosen
@@ -609,6 +841,9 @@ def select_views(
         >>> chosen, gains, best = select_views(quality, np.ones(3), max_views=3)
         >>> chosen, [round(g, 2) for g in gains]  # the duplicate view is skipped
         ([0, 2], [0.33, 0.33])
+        >>> quality = np.array([[1.0, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.04]])
+        >>> select_views(quality, np.ones(3), None, 0.0, completeness=0.95)[0]
+        [0, 1]
     """
     quality = np.asarray(quality, dtype=float)
     weights = np.asarray(weights, dtype=float)
@@ -619,19 +854,32 @@ def select_views(
     if total <= 0 or not quality.size:
         return chosen, gains, best
     available = np.ones(len(quality), dtype=bool)
-    for _ in range(max(0, max_views)):
+    limit = len(quality) if max_views is None else max(0, min(max_views, len(quality)))
+    goal = None
+    if completeness is not None:
+        goal = completeness * float(quality.max(axis=0) @ weights)
+    covered = 0.0
+    for _ in range(limit):
+        if goal is not None and covered >= goal - 1e-12:
+            break
         gain = (np.maximum(quality - best[None, :], 0.0) * weights[None, :]).sum(axis=1)
         gain[~available] = -1.0
-        score = gain
+        score = gain if preference is None else gain * preference
         if directions is not None and chosen and diversity > 0:
             cosines = np.clip(directions @ directions[chosen].T, -1.0, 1.0)
             separation = np.degrees(np.arccos(cosines)).min(axis=1) / 180.0
-            score = gain * (1.0 + diversity * separation)
+            score = score * (1.0 + diversity * separation)
+        score = np.where(available, score, -1.0)
         pick = int(np.argmax(score))
-        if gain[pick] / total < min_gain:
-            break
+        if gain[pick] <= 0 or gain[pick] / total < min_gain:
+            # The preferred view adds too little; a less preferred one may
+            # still add enough.
+            pick = int(np.argmax(gain))
+            if gain[pick] <= 0 or gain[pick] / total < min_gain:
+                break
         chosen.append(pick)
         gains.append(float(gain[pick] / total))
+        covered += float(gain[pick])
         best = np.maximum(best, quality[pick])
         available[pick] = False
     return chosen, gains, best
@@ -720,11 +968,16 @@ class DroneViewSelector:
         cameras (Sequence[DroneCamera]):
             The flight, from
             :func:`~rapidtools.data_sources.read_drone_images`.
-        max_views (int):
-            Most photos kept per asset. Defaults to 4.
+        max_views (int | None):
+            Most photos kept per asset. ``None`` (default) keeps as many
+            as it takes to reach ``completeness``.
+        completeness (float | None):
+            Photos are added until the set shows this share of everything
+            the flight shows of the asset. Defaults to 0.95. ``None``
+            leaves the stopping to ``max_views`` and ``min_gain``.
         min_gain (float):
             A further photo is kept only if it adds at least this share of
-            the asset's surface. Defaults to 0.03.
+            the asset's surface. Defaults to 0.01.
         default_height_m (float):
             Prism height for assets without a height attribute. Defaults to
             6.0 (a two-story house).
@@ -738,21 +991,34 @@ class DroneViewSelector:
             name of an asset attribute, or a function ``(lon, lat) ->
             elevation`` such as a DEM lookup.
         roof_weight (float):
-            Importance of roof area relative to wall area. Defaults to 1.0;
+            Importance of the roof relative to one side of the asset (or
+            to wall area, when ``balance_sides`` is off). Defaults to 1.0;
             ``0`` selects for facades only.
-        target_px_per_m (float):
-            Resolution at which a surface counts as fully resolved.
-            Defaults to 15.
-        full_incidence_deg (float):
-            Surfaces seen within this angle of their normal get full
-            credit. Defaults to 45.
+        balance_sides (bool):
+            Count every side of the asset the same, whatever its area, so
+            that the view set is chosen to show the asset from all sides:
+            the roof and each of the up to four wall sides contribute
+            equally to the objective. When ``False`` patches count by
+            area, which favors the roof and long facades. Defaults to
+            ``True``.
+        target_px_per_m (float | None):
+            Surface resolution (see :func:`surface_resolution`) at which a
+            patch counts as fully resolved. A view's quality on a patch is
+            its resolution as a share of this. ``None`` (default) uses,
+            for each asset, the finest resolution any photo of the flight
+            has at that asset, so the selection always prefers the view
+            that puts the most pixels on a surface. Give a number to treat
+            every view at or above it as equally good.
         max_incidence_deg (float):
             Surfaces seen more obliquely than this do not count. Defaults
             to 85.
         clip_penalty (float):
-            Exponent applied to the share of the asset inside the frame: a
-            photo that cuts the asset off is worth that much less on every
-            patch. ``0`` disables the penalty. Defaults to 1.0.
+            Exponent applied to the share of the asset inside the frame
+            when candidates are ranked: of two photos that add about the
+            same, the one that shows the whole asset is taken first. A
+            photo that cuts the asset off is still used when it shows
+            something no other photo does. ``0`` disables the preference.
+            Defaults to 1.0.
         diversity (float):
             Preference for new vantage points among near-equal candidates.
             Defaults to 0.15.
@@ -763,9 +1029,9 @@ class DroneViewSelector:
             Photos farther than this from an asset are not considered.
             Defaults to 400.
         max_candidates (int):
-            Photos per asset that get the full occlusion test, the best by
-            unoccluded quality within each viewing direction. Defaults to
-            160.
+            Photos per asset that get the full occlusion test: the best by
+            unoccluded quality for each side of the asset, then the best
+            overall. Defaults to 160.
         occluder_radius_m (float):
             Neighbors within this distance of an asset can hide it.
             Defaults to 80.
@@ -794,18 +1060,17 @@ class DroneViewSelector:
     def __init__(
         self,
         cameras: Sequence[DroneCamera],
-        max_views: int = 4,
-        min_gain: float = 0.03,
+        max_views: int | None = None,
+        min_gain: float = 0.01,
         default_height_m: float = 6.0,
         height_attribute: str | None = None,
         ground_elevation: GroundElevation = 0.0,
         roof_weight: float = 1.0,
-        target_px_per_m: float = 15.0,
-        full_incidence_deg: float = 45.0,
+        target_px_per_m: float | None = None,
         max_incidence_deg: float = 85.0,
         clip_penalty: float = 1.0,
         diversity: float = 0.15,
-        seen_threshold: float = 0.25,
+        seen_threshold: float = 0.15,
         max_range_m: float = 400.0,
         max_candidates: int = 160,
         occluder_radius_m: float = 80.0,
@@ -815,20 +1080,29 @@ class DroneViewSelector:
         roof_spacing_m: float = 2.5,
         point_radius_m: float = 1.0,
         cancel_event: threading.Event | None = None,
+        balance_sides: bool = True,
+        completeness: float | None = 0.95,
+        foreshortening: float = 1.0,
     ) -> None:
-        if max_views < 1:
+        if max_views is not None and max_views < 1:
             raise ValueError('max_views must be at least 1.')
+        if completeness is not None and not 0 < completeness <= 1:
+            raise ValueError('completeness must be in (0, 1].')
         if roof_weight < 0:
             raise ValueError('roof_weight cannot be negative.')
+        if target_px_per_m is not None and target_px_per_m <= 0:
+            raise ValueError('target_px_per_m must be positive.')
         self.cameras = list(cameras)
         self.max_views = max_views
+        self.completeness = completeness
         self.min_gain = min_gain
         self.default_height_m = default_height_m
         self.height_attribute = height_attribute
         self.ground_elevation = ground_elevation
         self.roof_weight = roof_weight
         self.target_px_per_m = target_px_per_m
-        self.full_incidence_deg = full_incidence_deg
+        self.balance_sides = balance_sides
+        self.foreshortening = foreshortening
         self.max_incidence_deg = max_incidence_deg
         self.clip_penalty = clip_penalty
         self.diversity = diversity
@@ -974,6 +1248,11 @@ class DroneViewSelector:
             permitted = None
             if allowed is not None and asset.id in allowed:
                 permitted = set(allowed[asset.id])
+            touching = [
+                blockers[i]
+                for i in tree.query(polygon.buffer(2 * PARTY_WALL_GAP_M))
+                if blockers[i][0] is not polygon
+            ]
             results[asset.id] = self._select_asset(
                 asset,
                 polygon,
@@ -984,6 +1263,7 @@ class DroneViewSelector:
                 edges,
                 tops,
                 permitted,
+                touching,
             )
         return results
 
@@ -998,6 +1278,7 @@ class DroneViewSelector:
         edges,
         tops,
         permitted=None,
+        touching=(),
     ) -> AssetViewSet:
         patches = surface_patches(
             polygon,
@@ -1008,6 +1289,19 @@ class DroneViewSelector:
             self.roof_spacing_m,
             self.roof_weight,
         )
+        if touching:
+            # Walls shared with an adjoining prism are not part of the
+            # exterior: nothing can see them and nothing needs to.
+            probe = patches.points + PARTY_WALL_GAP_M * patches.normals
+            shared = np.zeros(len(probe), dtype=bool)
+            for other, top in touching:
+                shared |= (
+                    ~patches.is_roof
+                    & (probe[:, 2] < top)
+                    & contains_xy(other, probe[:, 0], probe[:, 1])
+                )
+            if shared.any() and not shared.all():
+                patches = patches.without(shared)
         result = AssetViewSet(asset.id, height_m=height, ground_elevation_m=base)
         centroid = np.array([polygon.centroid.x, polygon.centroid.y, base + height / 2])
         candidates = np.asarray(
@@ -1016,7 +1310,9 @@ class DroneViewSelector:
         if permitted is not None and candidates.size:
             keep = [self.cameras[int(i)].image_id in permitted for i in candidates]
             candidates = candidates[np.asarray(keep, dtype=bool)]
-        total = float(patches.weights.sum())
+        area = patches.weights
+        weights = patches.side_weights(self.roof_weight) if self.balance_sides else area
+        total = float(weights.sum())
         if candidates.size:
             # Frustum cull on one point: drop photos whose frame is nowhere
             # near the asset before any per-patch work.
@@ -1033,8 +1329,8 @@ class DroneViewSelector:
             )
             candidates = candidates[(cam[:, 2] > 0.1) & (offset <= half).all(axis=1)]
 
-        def rate(index, occluder_edges=None, occluder_tops=None):
-            return view_quality(
+        def resolve(index, occluder_edges=None, occluder_tops=None):
+            return surface_resolution(
                 arrays['positions'][index],
                 arrays['rotations'][index],
                 arrays['focal'][index],
@@ -1043,16 +1339,15 @@ class DroneViewSelector:
                 patches,
                 occluder_edges,
                 occluder_tops,
-                target_px_per_m=self.target_px_per_m,
-                full_incidence_deg=self.full_incidence_deg,
                 max_incidence_deg=self.max_incidence_deg,
+                foreshortening=self.foreshortening,
             )
 
         if candidates.size and total > 0:
             # Cheap pass without occlusion, to find the photos worth the
             # ray casting: the best few from every viewing direction.
-            rough, in_frame = rate(candidates)
-            score = rough @ patches.weights
+            rough, in_frame = resolve(candidates)
+            score = rough @ weights
             keep = score > 0
             candidates, rough, in_frame, score = (
                 candidates[keep],
@@ -1062,62 +1357,73 @@ class DroneViewSelector:
             )
             result.n_candidates = int(len(candidates))
         if not candidates.size or total <= 0:
-            self._report(result, patches, np.zeros(len(patches.weights)))
+            self._report(result, patches, np.zeros(len(weights)), weights, 0.0)
             return result
         offsets = arrays['positions'][candidates] - centroid
         distance = np.linalg.norm(offsets, axis=1)
         directions = offsets / np.maximum(distance, 1e-9)[:, None]
+        image_resolution = arrays['focal'][candidates] / np.maximum(distance, 1e-9)
+        # What counts as full quality: a set resolution, or the finest any
+        # photo of this flight has at the asset.
+        target = self.target_px_per_m or float(image_resolution.max())
+        result.target_px_per_m = round(target, 2)
         if len(candidates) > self.max_candidates:
-            azimuth = np.degrees(np.arctan2(offsets[:, 0], offsets[:, 1])) % 360.0
-            elevation = np.degrees(np.arcsin(np.clip(directions[:, 2], -1, 1)))
-            sector = (azimuth // 30).astype(int) * 3 + np.digitize(
-                elevation, [35.0, 65.0]
-            )
-            per_sector = max(2, self.max_candidates // 36)
-            order = np.argsort(-score)
-            counts: dict[int, int] = defaultdict(int)
-            chosen_rows = []
-            for row in order:
-                if counts[int(sector[row])] < per_sector:
-                    counts[int(sector[row])] += 1
-                    chosen_rows.append(row)
-            for row in order:  # fill up with the best of the rest
-                if len(chosen_rows) >= self.max_candidates:
+            # Keep the photos that show each side best (before occlusion),
+            # then fill up with the best overall, so that no side loses its
+            # best views to a side that is easier to see.
+            groups = patches.side_of_patch()
+            present = [g for g in range(-1, len(SIDES)) if (groups == g).any()]
+            quota = max(2, self.max_candidates // (len(present) + 1))
+            keep_rows: dict[int, None] = {}
+            for group in present:
+                mask = groups == group
+                side_score = rough[:, mask] @ weights[mask]
+                for best_row in np.argsort(-side_score)[:quota]:
+                    if side_score[best_row] > 0:
+                        keep_rows[int(best_row)] = None
+            for next_row in np.argsort(-score):
+                if len(keep_rows) >= self.max_candidates:
                     break
-                if row not in chosen_rows:
-                    chosen_rows.append(row)
-            rows = np.sort(np.asarray(chosen_rows[: self.max_candidates]))
+                keep_rows.setdefault(int(next_row), None)
+            rows = np.sort(np.fromiter(keep_rows, dtype=int))[: self.max_candidates]
             candidates, in_frame = candidates[rows], in_frame[rows]
-            offsets, distance, directions = (
+            offsets, distance, directions, image_resolution = (
                 offsets[rows],
                 distance[rows],
                 directions[rows],
+                image_resolution[rows],
             )
-        quality, _ = rate(candidates, edges, tops)
-        frame_fraction = (in_frame * patches.weights[None, :]).sum(axis=1) / total
-        if self.clip_penalty > 0:
-            quality = quality * (frame_fraction**self.clip_penalty)[:, None]
+        resolution, _ = resolve(candidates, edges, tops)
+        quality = np.clip(resolution / target, 0.0, 1.0)
+        frame_fraction = (in_frame * area[None, :]).sum(axis=1) / float(area.sum())
         chosen, gains, best = select_views(
             quality,
-            patches.weights,
+            weights,
             self.max_views,
             self.min_gain,
             directions,
             self.diversity,
+            self.completeness,
+            frame_fraction**self.clip_penalty if self.clip_penalty > 0 else None,
+        )
+        attainable = quality.max(axis=0)
+        result.flight_coverage = round(float(attainable @ weights / total), 4)
+        result.flight_seen_fraction = round(
+            float(area[attainable >= self.seen_threshold].sum() / area.sum()), 4
         )
         project = self._project
         assert project is not None  # set by select()
-        covered = np.zeros(len(patches.weights))
+        covered = np.zeros(len(weights))
         sides = patches.side_of_patch()
         for row, gain in zip(chosen, gains, strict=True):
             camera = self.cameras[int(candidates[row])]
-            added = np.maximum(quality[row] - covered, 0.0) * patches.weights
+            added = np.maximum(quality[row] - covered, 0.0) * area
             covered = np.maximum(covered, quality[row])
             shows = []
             for name, mask in [('roof', sides < 0)] + [
                 (side, sides == i) for i, side in enumerate(SIDES)
             ]:
-                weight = float(patches.weights[mask].sum())
+                weight = float(area[mask].sum())
                 if weight > 0 and added[mask].sum() / weight >= 0.15:
                     shows.append(name)
             corners = self._prism_corners(patches)
@@ -1138,7 +1444,7 @@ class DroneViewSelector:
                 SelectedView(
                     camera=camera,
                     gain=round(gain, 4),
-                    quality=round(float(quality[row] @ patches.weights / total), 4),
+                    quality=round(float(quality[row] @ weights / total), 4),
                     azimuth_deg=round(
                         float(
                             np.degrees(np.arctan2(offsets[row, 0], offsets[row, 1]))
@@ -1157,9 +1463,10 @@ class DroneViewSelector:
                     frame_fraction=round(float(frame_fraction[row]), 3),
                     bbox=bbox,
                     outline=outline,
+                    resolution_px_per_m=round(float(image_resolution[row]), 1),
                 )
             )
-        self._report(result, patches, best)
+        self._report(result, patches, best, weights, target)
         return result
 
     @staticmethod
@@ -1212,14 +1519,21 @@ class DroneViewSelector:
         return projected
 
     def _report(
-        self, result: AssetViewSet, patches: SurfacePatches, best: np.ndarray
+        self,
+        result: AssetViewSet,
+        patches: SurfacePatches,
+        best: np.ndarray,
+        objective_weights: np.ndarray,
+        target: float,
     ) -> None:
         """Fill the coverage figures and the list of unseen walls."""
         weights = patches.weights
         total = float(weights.sum())
-        if total <= 0:
+        if total <= 0 or objective_weights.sum() <= 0:
             return
-        result.coverage = round(float(best @ weights / total), 4)
+        result.coverage = round(
+            float(best @ objective_weights / objective_weights.sum()), 4
+        )
         result.seen_fraction = round(
             float(weights[best >= self.seen_threshold].sum() / total), 4
         )
@@ -1229,11 +1543,12 @@ class DroneViewSelector:
         ]:
             weight = float(weights[mask].sum())
             if weight > 0:
-                result.coverage_by_side[name] = round(
-                    float(best[mask] @ weights[mask] / weight), 3
-                )
+                share = float(best[mask] @ weights[mask] / weight)
+                result.coverage_by_side[name] = round(share, 3)
+                result.resolution_by_side[name] = round(share * target, 1)
         unproject = self._unproject
         assert unproject is not None  # set by select()
+        wall_sides = patches.side_of_wall()
         for index, (x0, y0, x1, y1) in enumerate(patches.walls):
             mask = patches.wall == index
             weight = float(weights[mask].sum())
@@ -1255,7 +1570,7 @@ class DroneViewSelector:
                 {
                     'wall': index,
                     'facing_deg': round(facing, 1) % 360.0,
-                    'side': SIDES[int(math.floor((facing + 45.0) / 90.0)) % 4],
+                    'side': SIDES[int(wall_sides[index])],
                     'length_m': round(length, 1),
                     'coverage': round(coverage, 3),
                     'line': [list(unproject(x0, y0)), list(unproject(x1, y1))],
@@ -1338,10 +1653,14 @@ class DroneImageExtractor:
     multi-view record of every asset.
 
     The step also writes what the flight did and did not capture to each
-    asset: ``drone_view_coverage`` (quality-weighted share of the surface
-    shown), ``drone_seen_fraction``, ``drone_coverage_roof`` and
-    ``drone_coverage_north`` / ``_east`` / ``_south`` / ``_west``,
-    ``drone_unseen_sides`` and ``n_drone_views``.
+    asset: ``drone_view_coverage`` (how well the chosen photos show the
+    asset, see :class:`AssetViewSet`), ``drone_flight_coverage`` (the same
+    for every photo of the flight together, the ceiling of the former),
+    ``drone_seen_fraction``, ``drone_coverage_roof`` and
+    ``drone_coverage_north`` / ``_east`` / ``_south`` / ``_west``, the
+    resolution reached on each of those sides in pixels per meter of
+    surface (``drone_px_per_m_roof`` and so on), ``drone_unseen_sides`` and
+    ``n_drone_views``.
 
     Args:
         images (Sequence[DroneCamera] | str | Path):
@@ -1350,8 +1669,10 @@ class DroneImageExtractor:
             of photos to read with its default settings.
         save_directory (str | Path):
             Where the crops are written.
-        max_views (int):
-            Most photos kept per asset. Defaults to 4.
+        max_views (int | None):
+            Most photos kept per asset. ``None`` (default) keeps as many
+            as it takes to show nearly everything the flight captured of
+            the asset (see ``completeness`` of :class:`DroneViewSelector`).
         crop_buffer (float | str):
             Margin around the projected asset: a percentage of its longest
             side (``'20%'``, the default) or pixels.
@@ -1440,7 +1761,7 @@ class DroneImageExtractor:
         self,
         images: Sequence[DroneCamera] | str | Path,
         save_directory: str | Path,
-        max_views: int = 4,
+        max_views: int | None = None,
         crop_buffer: float | str = '20%',
         position_error_m: float = 2.0,
         angle_error_deg: float = 1.0,
@@ -1588,6 +1909,7 @@ class DroneImageExtractor:
                 'view_azimuth_deg': view.azimuth_deg,
                 'view_elevation_deg': view.elevation_deg,
                 'distance_m': view.distance_m,
+                'resolution_px_per_m': view.resolution_px_per_m,
                 'shows': list(view.shows),
                 'view_quality': view.quality,
                 'coverage_gain': view.gain,
@@ -1628,8 +1950,10 @@ class DroneImageExtractor:
         for image_id in tqdm(sorted(jobs), desc='Refining poses'):
             raise_if_canceled(self.cancel_event, 'drone pose refinement')
             camera = cameras[image_id]
+            # Masks at a reduced size are all the matching needs; at the size
+            # of a 60-megapixel photo a handful of them fill the memory.
             output = self.refine_model.run_inference(
-                [str(camera.path)], prompt=self.refine_prompt
+                [str(camera.path)], prompt=self.refine_prompt, max_mask_side=1024
             )
             masks = output.masks[0] if output is not None and output.masks else None
             if masks is None or not len(masks):
@@ -1755,6 +2079,7 @@ class DroneImageExtractor:
                 {
                     f'n_{prefix}_views': attached,
                     f'{prefix}_view_coverage': view_set.coverage,
+                    f'{prefix}_flight_coverage': view_set.flight_coverage,
                     f'{prefix}_seen_fraction': view_set.seen_fraction,
                     f'{prefix}_unseen_sides': sorted(
                         {wall['side'] for wall in view_set.unseen_walls}
@@ -1765,5 +2090,8 @@ class DroneImageExtractor:
             for side in ('roof', *SIDES):
                 if side in sides:
                     asset.attributes[f'{prefix}_coverage_{side}'] = sides[side]
+                    asset.attributes[f'{prefix}_px_per_m_{side}'] = (
+                        view_set.resolution_by_side.get(side, 0.0)
+                    )
         logger.info(f'Saved {len(crops)} crops to {self.save_directory}.')
         return asset_collection
