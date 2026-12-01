@@ -111,7 +111,9 @@ Trees are not modeled. A wall the numbers call well covered can be behind a
 canopy in every chosen photo, so look at the contact sheets before relying
 on a side.
 
-The camera angle sets the ceiling for walls. At 30 degrees off nadir a wall
-gets about half the resolution of a roof. In this survey the east-west
-lines of one area were flown straight down, and the east and west walls
-there came out a third coarser than the others.
+The flying height sets the ceiling for walls. A wall gets at most half the
+resolution a roof gets from overhead, and this survey reaches that; a
+steeper tilt would not raise it, a lower flight would. Direction is what
+the flight plan can get wrong. In this survey the east-west lines of one
+area were flown straight down, and the east and west walls there came out
+a third coarser than the others.

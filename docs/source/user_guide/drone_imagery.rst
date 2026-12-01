@@ -266,13 +266,26 @@ well inside the survey, in pixels per meter of surface.
 
 The default reaches 95% of what the whole flight holds with a quarter of
 the photos. Walls come out at about half the resolution of roofs, which is
-what a camera 30 degrees off nadir can give; a second pass at 45 degrees
-would raise it.
+the ceiling for a camera at this height: a wall is seen best 45 degrees off
+straight down, where it gets half of what a roof gets from overhead.
+
+A steeper tilt would not have raised it. Scoring the same camera positions
+with the tilt changed to 45 degrees leaves the walls at 55 pixels per meter
+and drops the roofs from 117 to 99, because a frame at 30 degrees already
+reaches 49 degrees at its far edge and, with a photo every 11 m, each wall
+is caught near its best angle. Flying lower or a longer lens raises wall
+resolution; tilt in this range does not.
 
 The same numbers showed a gap in the flight plan. In one of the two areas
 the east-west lines were flown with the camera straight down, and the east
 and west walls there reached 39 pixels per meter against 56 for the north
-and south walls.
+and south walls. Scored with those lines tilted like the others, they come
+out at 56 as well.
+
+Building heights mattered little. The footprints carry none, so every
+building was a 6 m box. On the 72 buildings that have a county height (3 to
+10 m), choosing the views with the real heights raised the wall resolution
+from 53.8 to 54.4 pixels per meter.
 
 Finding what the flight missed
 ------------------------------
