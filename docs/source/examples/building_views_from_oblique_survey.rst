@@ -85,7 +85,7 @@ at a shallow angle. The crops are ordered by how much each adds.
      - 43
    * - Every photo of the flight
      - 28.7
-     - 123
+     - 122
      - 59
      - 48
 

@@ -260,7 +260,7 @@ well inside the survey, in pixels per meter of surface.
      - 43
    * - Every photo of the flight
      - 28.7
-     - 123
+     - 122
      - 59
      - 48
 
