@@ -960,3 +960,224 @@ def test_get_image_patch_zero_missing_ratio_accepts_complete_patch(geo_tif):
         lon, lat = _center_lonlat(reader)
         ring = _square_ring(lon, lat, 2e-4)
         assert reader.get_image_patch(ring, max_missing_data_ratio=0.0) is not None
+
+
+# ==========================================
+# Choosing what counts as an empty pixel
+# ==========================================
+
+
+def _untagged_alpha_tif(tmp_path, dtype=np.uint8, name='untagged.tif'):
+    """
+    64x64 RGB raster with a transparency band that is not tagged as alpha.
+
+    The right half is empty (RGB 0, band 4 = 0) and the file has no nodata
+    value, so its own mask says every pixel is valid.
+    """
+    top = np.iinfo(dtype).max
+    rng = np.random.default_rng(7)
+    data = rng.integers(top // 8, top // 2, (4, 64, 64)).astype(dtype)
+    data[3] = top
+    data[:, :, 32:] = 0
+    path = tmp_path / name
+    with rasterio.open(
+        path,
+        'w',
+        driver='GTiff',
+        width=64,
+        height=64,
+        count=4,
+        dtype=np.dtype(dtype).name,
+        crs=CRS.from_epsg(32611),
+        transform=from_origin(390000.0, 3775000.0, 0.5, 0.5),
+        alpha='unspecified',
+    ) as dst:
+        dst.write(data)
+    with rasterio.open(path) as src:
+        assert src.nodata is None
+        assert (src.read_masks(1) > 0).all()
+    return path
+
+
+def _tile_count(path, empty_pixels, **kwargs):
+    """Number of 32 px tiles kept when at most half of a tile may be empty."""
+    with OrthomosaicReader(path, empty_pixels=empty_pixels) as reader:
+        return len(
+            list(
+                reader.generate_tiles(
+                    patch_size=32,
+                    overlap_ratio=0.0,
+                    max_missing_data_ratio=0.5,
+                    **kwargs,
+                )
+            )
+        )
+
+
+def test_parse_empty_pixels_accepts_every_form():
+    """Each supported form is reduced to a (kind, value) pair."""
+    parse = ortho_module._parse_empty_pixels
+    assert parse('auto', 3) == ('auto', None)
+    assert parse(' AUTO ', 3) == ('auto', None)
+    assert parse('band:4', 4) == ('band', 4)
+    assert parse('Band : 2', 4) == ('band', 2)
+    assert parse(None, 3) == ('none', None)
+    assert parse(0, 4) == ('color', (0.0, 0.0, 0.0))
+    assert parse(255, 1) == ('color', (255.0,))
+    assert parse(np.float32(0.5), 3) == ('color', (0.5, 0.5, 0.5))
+    assert parse((255, 255, 255), 3) == ('color', (255.0, 255.0, 255.0))
+    assert parse(np.array([0, 0]), 3) == ('color', (0.0, 0.0))
+
+    def rule(pixels):
+        return pixels[0] == 0
+
+    assert parse(rule, 3) == ('function', rule)
+
+
+@pytest.mark.parametrize(
+    'bad',
+    ['alpha', 'band:0', 'band:5', 'band:x', True, [], [0, 'a'], (0, 0, 0, 0, 0), {}],
+)
+def test_parse_empty_pixels_rejects_unsupported_rules(bad):
+    """Unknown rules and bands the raster lacks fail with a clear error."""
+    with pytest.raises(ValueError, match='empty_pixels'):
+        ortho_module._parse_empty_pixels(bad, 4)
+
+
+def test_empty_pixels_is_checked_when_the_reader_is_created(geo_tif):
+    """A bad rule fails at construction, before any tile is read."""
+    with pytest.raises(ValueError, match='names band 4'):
+        OrthomosaicReader(geo_tif, empty_pixels='band:4')
+    reader = OrthomosaicReader(geo_tif)
+    assert reader.empty_pixels == 'auto'
+
+
+def test_untagged_alpha_band_needs_a_rule_to_skip_empty_tiles(tmp_path):
+    """The file's mask keeps every tile; naming the band skips the empty half."""
+    path = _untagged_alpha_tif(tmp_path)
+    assert _tile_count(path, 'auto') == 4
+    assert _tile_count(path, 'band:4') == 2
+    assert _tile_count(path, 0) == 2
+    assert _tile_count(path, (0, 0, 0)) == 2
+    assert _tile_count(path, lambda pixels: pixels[3] == 0) == 2
+    assert _tile_count(path, None) == 4
+
+
+def test_band_rule_judges_tiles_before_reading_their_pixels(tmp_path, monkeypatch):
+    """A band rule reads one band per tile and all bands only for kept tiles."""
+    path = _untagged_alpha_tif(tmp_path)
+    with OrthomosaicReader(path, empty_pixels='band:4') as reader:
+        reads = []
+        original = reader._dataset.read
+
+        class Spy:
+            def __getattr__(self, name):
+                return getattr(reader_dataset, name)
+
+            def read(self, *args, **kwargs):
+                reads.append(args[0] if args else kwargs.get('indexes'))
+                return original(*args, **kwargs)
+
+        reader_dataset = reader._dataset
+        monkeypatch.setattr(reader, '_dataset', Spy())
+        tiles = list(
+            reader.generate_tiles(
+                patch_size=32, overlap_ratio=0.0, max_missing_data_ratio=0.5
+            )
+        )
+        monkeypatch.setattr(reader, '_dataset', reader_dataset)
+    assert len(tiles) == 2
+    # Four mask reads of band 4, two full reads for the tiles that were kept:
+    assert reads.count(4) == 4
+    assert reads.count(None) == 2
+
+
+def test_color_rule_matches_a_white_background(tmp_path):
+    """One value per band names the empty color; other colors stay valid."""
+    data = np.full((3, 64, 64), 255, dtype=np.uint8)
+    data[:, :, :32] = 90
+    data[0, :8, 32:] = 0  # red channel differs here, so these are not white
+    transform = from_origin(-118.2, 34.1, 1e-4, 1e-4)
+    path = _write_raster(tmp_path / 'white.tif', data, CRS.from_epsg(4326), transform)
+    assert _tile_count(path, 'auto') == 4
+    assert _tile_count(path, (255, 255, 255)) == 2
+    assert _tile_count(path, 255) == 2
+    # Looking at the green band only, the top-right tile is fully empty too:
+    with OrthomosaicReader(path, empty_pixels=(255, 255, 255)) as reader:
+        valid = reader._valid_mask(rasterio.windows.Window(32, 0, 32, 32))
+    assert valid[:8].all() and not valid[8:].any()
+
+
+def test_color_rule_matches_nan(tmp_path):
+    """NaN can be named as the empty value of a float raster without nodata."""
+    data = np.full((1, 64, 64), 5.0, dtype=np.float32)
+    data[:, :, 32:] = np.nan
+    transform = from_origin(-118.2, 34.1, 1e-4, 1e-4)
+    path = _write_raster(tmp_path / 'nan.tif', data, CRS.from_epsg(4326), transform)
+    assert _tile_count(path, float('nan')) == 2
+
+
+def test_function_rule_must_return_one_value_per_pixel(tmp_path):
+    """A function returning the wrong shape is reported when the file opens."""
+    path = _untagged_alpha_tif(tmp_path)
+    reader = OrthomosaicReader(path, empty_pixels=lambda pixels: pixels == 0)
+    # The rule is first applied when the reader opens the file, and a
+    # failure there closes the file again:
+    with pytest.raises(ValueError, match='must return an array shaped'):
+        reader.__enter__()
+    assert reader._dataset is None
+
+
+def test_none_rule_ignores_the_file_mask(feet_tif):
+    """empty_pixels=None keeps tiles the file's nodata value would skip."""
+    kwargs = {'patch_size': 32, 'overlap_ratio': 0.0, 'max_missing_data_ratio': 0.5}
+    with OrthomosaicReader(feet_tif) as reader:
+        assert len(list(reader.generate_tiles(**kwargs))) == 2
+    with OrthomosaicReader(feet_tif, empty_pixels=None) as reader:
+        assert len(list(reader.generate_tiles(**kwargs))) == 4
+
+
+def test_get_image_patch_follows_the_rule(tmp_path):
+    """A patch in the empty half is dropped only when the rule sees it empty."""
+    path = _untagged_alpha_tif(tmp_path)
+    for rule, expected in (('auto', True), ('band:4', False), (0, False)):
+        with OrthomosaicReader(path, empty_pixels=rule) as reader:
+            min_lon, min_lat, max_lon, max_lat = reader.dataset_extent
+            lon = min_lon + 0.75 * (max_lon - min_lon)
+            lat = (min_lat + max_lat) / 2
+            result = reader.get_image_patch([(lon, lat)], buffer='4 m')
+        assert (result is not None) is expected, rule
+
+
+@pytest.mark.parametrize('rule', ['band:4', 0, None, lambda pixels: pixels[3] == 0])
+def test_ground_outside_the_raster_is_always_empty(tmp_path, rule):
+    """Padding beyond the raster counts as missing under every rule."""
+    path = _untagged_alpha_tif(tmp_path)
+    with OrthomosaicReader(path, empty_pixels=rule) as reader:
+        min_lon, min_lat, max_lon, max_lat = reader.dataset_extent
+        # A point on the valid left edge: half of a padded patch is outside.
+        point = [(min_lon, (min_lat + max_lat) / 2)]
+        padded = reader.get_image_patch(
+            point, buffer='4 m', pad_edges=True, max_missing_data_ratio=0.3
+        )
+        clipped = reader.get_image_patch(
+            point, buffer='4 m', pad_edges=False, max_missing_data_ratio=0.3
+        )
+        window = rasterio.windows.Window(-8, 8, 16, 16)
+        valid = reader._valid_mask(window, boundless=True)
+    assert padded is None
+    assert clipped is not None
+    assert not valid[:, :8].any() and valid[:, 8:].all()
+
+
+def test_global_stats_follow_the_rule(tmp_path):
+    """Brightness statistics leave out the pixels the rule calls empty."""
+    path = _untagged_alpha_tif(tmp_path, dtype=np.uint16, name='untagged16.tif')
+    with OrthomosaicReader(path, empty_pixels='band:4') as reader:
+        band_min = reader.global_min
+    with OrthomosaicReader(path, empty_pixels=0) as reader:
+        color_min = reader.global_min
+    with OrthomosaicReader(path, empty_pixels=None) as reader:
+        none_min = reader.global_min
+    assert band_min >= 65535 // 8 and color_min == band_min
+    assert none_min == 0

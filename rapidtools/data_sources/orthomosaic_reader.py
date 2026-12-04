@@ -68,8 +68,9 @@ Example:
 
 import math
 import re
-from collections.abc import Generator
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
+from numbers import Real
 from pathlib import Path
 from typing import Any, Literal, overload
 
@@ -97,6 +98,77 @@ from rapidtools.constants import (
 
 DEFAULT_PATCH_SIZE = 512
 DEFAULT_PATCH_OVERLAP_RATIO = 0.2
+
+# What a reader treats as an empty pixel (see OrthomosaicReader):
+EmptyPixels = str | float | Sequence[float] | Callable[[np.ndarray], np.ndarray] | None
+
+
+def _parse_empty_pixels(empty_pixels: Any, band_count: int) -> tuple[str, Any]:
+    """
+    Check an ``empty_pixels`` setting and return it as ``(kind, value)``.
+
+    Args:
+        empty_pixels: The setting as given to :class:`OrthomosaicReader`.
+        band_count: Number of bands in the raster it will be applied to.
+
+    Returns:
+        tuple[str, Any]: ``('auto', None)``, ``('band', index)`` with a
+        1-based band index, ``('color', values)`` with one value per compared
+        band, ``('function', callable)`` or ``('none', None)``.
+
+    Raises:
+        ValueError: If the setting is not one of the supported forms or
+            names a band the raster does not have.
+
+    Example:
+        >>> _parse_empty_pixels('band:4', band_count=4)
+        ('band', 4)
+        >>> _parse_empty_pixels(0, band_count=4)
+        ('color', (0.0, 0.0, 0.0))
+        >>> _parse_empty_pixels((255, 255, 255), band_count=3)
+        ('color', (255.0, 255.0, 255.0))
+    """
+    if empty_pixels is None:
+        return 'none', None
+    if isinstance(empty_pixels, str):
+        text = empty_pixels.strip().lower()
+        if text == 'auto':
+            return 'auto', None
+        match = re.fullmatch(r'band\s*:\s*(\d+)', text)
+        if match is None:
+            raise ValueError(
+                f"Unsupported empty_pixels '{empty_pixels}'. Use 'auto', "
+                "'band:<number>' (e.g. 'band:4'), a pixel value, one value per "
+                'band, a function or None.'
+            )
+        band = int(match.group(1))
+        if not 1 <= band <= band_count:
+            raise ValueError(
+                f"empty_pixels '{empty_pixels}' names band {band}, but the "
+                f'raster has {band_count} band(s).'
+            )
+        return 'band', band
+    if callable(empty_pixels):
+        return 'function', empty_pixels
+    if isinstance(empty_pixels, Real) and not isinstance(empty_pixels, bool):
+        # One value for all the bands that make up the RGB patches:
+        return 'color', (float(empty_pixels),) * min(3, band_count)
+    if isinstance(empty_pixels, (Sequence, np.ndarray)):
+        values = tuple(empty_pixels)
+        if values and all(
+            isinstance(v, Real) and not isinstance(v, bool) for v in values
+        ):
+            if len(values) > band_count:
+                raise ValueError(
+                    f'empty_pixels has {len(values)} values, but the raster '
+                    f'has {band_count} band(s).'
+                )
+            return 'color', tuple(float(v) for v in values)
+    raise ValueError(
+        f"Unsupported empty_pixels {empty_pixels!r}. Use 'auto', "
+        "'band:<number>' (e.g. 'band:4'), a pixel value, one value per band, "
+        'a function or None.'
+    )
 
 
 @dataclass(frozen=True)
@@ -191,8 +263,29 @@ class OrthomosaicReader:
     percentile statistics. These are used to radiometrically scale
     high-bit-depth imagery consistently across all extracted patches.
 
+    Patches and tiles with too little imagery are skipped. Which pixels count
+    as empty is set by ``empty_pixels``:
+
+    - ``'auto'`` (the default) trusts the file: its nodata value, alpha band
+      or internal mask.
+    - ``'band:4'`` (any band number) reads that band as transparency, so a
+      pixel is empty where the band is 0. Use it for orthomosaics whose
+      alpha band is not tagged as one.
+    - A number such as ``0`` makes a pixel empty when its red, green and
+      blue values all equal it. A sequence such as ``(255, 255, 255)`` gives
+      one value per band, in band order.
+    - A function receives the pixels as an array shaped
+      ``(bands, rows, cols)`` and returns a boolean array shaped
+      ``(rows, cols)`` that is ``True`` where a pixel is empty.
+    - ``None`` treats no pixel as empty, so nothing is skipped.
+
+    Ground outside the raster is always empty. How much of a patch may be
+    empty before it is skipped is a separate setting of each method
+    (``max_missing_data_ratio``, ``min_footprint_coverage``).
+
     Attributes:
         dataset_path (Path): Absolute path to the orthomosaic on disk.
+        empty_pixels: The rule that decides which pixels are empty, as given.
         width (int): Raster width in pixels.
         height (int): Raster height in pixels.
         global_min (float | None): Robust global minimum pixel value, set on
@@ -209,18 +302,29 @@ class OrthomosaicReader:
         ...     result = reader.get_image_patch(asset_coords)
         ...     if result is not None:
         ...         patch, pixel_coords, bbox = result
+
+        Skip the empty margins of an orthomosaic whose fourth band holds
+        the transparency but is not tagged as alpha:
+
+        >>> with OrthomosaicReader('path/to/map.tif', empty_pixels='band:4') as r:
+        ...     tiles = list(r.generate_tiles(patch_size=50, unit='meters'))
     """
 
-    def __init__(self, dataset_path: str | Path):
+    def __init__(self, dataset_path: str | Path, empty_pixels: EmptyPixels = 'auto'):
         """
         Initialize the reader and validate the target dataset.
 
         Args:
             dataset_path: The file path to the orthomosaic TIFF.
+            empty_pixels: Which pixels count as empty: ``'auto'`` (the file's
+                own mask), ``'band:<number>'``, a pixel value, one value per
+                band, a function or ``None`` (see the class description).
 
         Raises:
             FileNotFoundError: If the provided path does not exist on disk.
-            ValueError: If the file does not have a valid TIFF extension.
+            ValueError: If the file does not have a valid TIFF extension, or
+                ``empty_pixels`` is not a supported rule or names a band the
+                raster does not have.
 
         Example:
             >>> reader = OrthomosaicReader('path/to/map.tif')
@@ -251,6 +355,10 @@ class OrthomosaicReader:
         with rasterio_open(self.dataset_path) as src:
             self.width = src.width
             self.height = src.height
+            band_count = src.count
+
+        self.empty_pixels = empty_pixels
+        self._empty_rule = _parse_empty_pixels(empty_pixels, band_count)
 
     def __enter__(self):
         """
@@ -312,16 +420,28 @@ class OrthomosaicReader:
         # up in the RGB patches take part in the statistics: an alpha or
         # near-infrared band (65535 everywhere for 16-bit RGBA) would
         # otherwise dominate the percentiles and leave every patch dark.
-        thumbnail = self._dataset.read(out_shape=out_shape)[:3]
+        all_bands = self._dataset.read(out_shape=out_shape)
+        thumbnail = all_bands[:3]
 
-        # Validity comes from the dataset mask, which honors nodata values
-        # (including NaN, which never compares equal to itself), alpha bands
-        # and internal masks alike:
-        valid_mask = (
-            self._dataset.read_masks(1, out_shape=out_shape[1:]) > 0
-            if self._dataset.nodata is not None or self._dataset.count > 3
-            else np.any(thumbnail != 0, axis=0)
-        )
+        kind, rule = self._empty_rule
+        if kind == 'auto':
+            # Validity comes from the dataset mask, which honors nodata values
+            # (including NaN, which never compares equal to itself), alpha
+            # bands and internal masks alike:
+            valid_mask = (
+                self._dataset.read_masks(1, out_shape=out_shape[1:]) > 0
+                if self._dataset.nodata is not None or self._dataset.count > 3
+                else np.any(thumbnail != 0, axis=0)
+            )
+        elif kind == 'band':
+            valid_mask = all_bands[rule - 1] > 0
+        else:
+            try:
+                valid_mask = self._pixels_valid(all_bands)
+            except Exception:
+                # A rule function that fails must not leave the file open:
+                self.__exit__(None, None, None)
+                raise
         valid_data = thumbnail[:, valid_mask]
         valid_data = valid_data[np.isfinite(valid_data)]
 
@@ -344,6 +464,93 @@ class OrthomosaicReader:
         if self._dataset is not None:
             self._dataset.close()
             self._dataset = None
+
+    def _pixels_valid(self, image_array: np.ndarray) -> np.ndarray:
+        """
+        Apply a rule that needs the pixel values (color, function or none).
+
+        Args:
+            image_array: Pixels shaped ``(bands, rows, cols)``.
+
+        Returns:
+            np.ndarray: Boolean array ``(rows, cols)``, ``True`` where the
+            pixel holds data.
+
+        Raises:
+            ValueError: If a user function returns an array of another shape.
+        """
+        kind, rule = self._empty_rule
+        shape_2d = image_array.shape[1:]
+        if kind == 'color':
+            empty = np.ones(shape_2d, dtype=bool)
+            # The rule may name fewer values than the raster has bands:
+            for band, value in zip(image_array, rule, strict=False):
+                empty &= np.isnan(band) if math.isnan(value) else band == value
+            return ~empty
+        if kind == 'function':
+            empty = np.asarray(rule(image_array))
+            if empty.shape != shape_2d:
+                raise ValueError(
+                    'The empty_pixels function must return an array shaped '
+                    f'(rows, cols) = {shape_2d}, got {empty.shape}.'
+                )
+            return ~empty.astype(bool)
+        return np.ones(shape_2d, dtype=bool)
+
+    def _valid_mask(
+        self,
+        window: Window,
+        image_array: np.ndarray | None = None,
+        boundless: bool = False,
+    ) -> np.ndarray:
+        """
+        Tell which pixels of a window hold data under the ``empty_pixels`` rule.
+
+        Args:
+            window: The raster window to judge.
+            image_array: The window's pixels ``(bands, rows, cols)`` when
+                they were already read; rules that need pixel values then
+                use them instead of reading the window again.
+            boundless: Whether the window may reach beyond the raster (the
+                part outside is always empty).
+
+        Returns:
+            np.ndarray: Boolean array ``(rows, cols)``, ``True`` where the
+            pixel holds data.
+        """
+        dataset = self._dataset
+        if dataset is None:
+            raise RuntimeError(_NOT_ENTERED_MSG)
+        kind, rule = self._empty_rule
+        if kind == 'auto':
+            # The dataset mask honors nodata values, alpha bands and internal
+            # masks alike (rotated orthomosaics often mark their empty
+            # corners only through an alpha band):
+            return dataset.read_masks(1, window=window, boundless=boundless) > 0
+        if kind == 'band':
+            # Read on its own with a zero fill, so the ground outside the
+            # raster is empty whatever the dataset's nodata value is:
+            if boundless:
+                band = dataset.read(rule, window=window, boundless=True, fill_value=0)
+            else:
+                band = dataset.read(rule, window=window)
+            return band > 0
+        if image_array is None:
+            if kind == 'none':
+                image_array = np.empty(
+                    (0, int(round(window.height)), int(round(window.width)))
+                )
+            elif boundless:
+                image_array = dataset.read(window=window, boundless=True, fill_value=0)
+            else:
+                image_array = dataset.read(window=window)
+        valid = self._pixels_valid(image_array)
+        if boundless:
+            rows = np.arange(valid.shape[0]) + int(round(window.row_off))
+            cols = np.arange(valid.shape[1]) + int(round(window.col_off))
+            valid &= ((rows >= 0) & (rows < dataset.height))[:, None]
+            valid &= ((cols >= 0) & (cols < dataset.width))[None, :]
+        return valid
 
     def get_mosaic_bbox_wgs84(self) -> tuple[float, float, float, float]:
         """
@@ -432,8 +639,9 @@ class OrthomosaicReader:
                 the asset (``Point``, ``Line``, or ``Polygon``).
             max_missing_data_ratio:
                 The maximum acceptable fraction (0.0 to 1.0) of missing pixels
-                in the crop, judged from the dataset mask (nodata value, alpha
-                band or internal mask). If exceeded, extraction is aborted.
+                in the crop, judged by the reader's ``empty_pixels`` rule (by
+                default the dataset mask: nodata value, alpha band or
+                internal mask). If exceeded, extraction is aborted.
             buffer:
                 The padding applied around the geometry. Can be a percentage
                 (e.g., '20%'), an absolute CRS distance (e.g., 50.0), or a
@@ -564,12 +772,9 @@ class OrthomosaicReader:
         )
         if image_array.size == 0:
             return None
-        # Validity comes from the dataset mask, which honors nodata values,
-        # alpha bands and internal masks alike (rotated orthomosaics often mark
-        # their empty corners only through an alpha band):
-        valid_mask = (
-            self._dataset.read_masks(1, window=read_window, boundless=boundless) > 0
-        )
+        # Validity follows the reader's empty_pixels rule (by default the
+        # dataset mask):
+        valid_mask = self._valid_mask(read_window, image_array, boundless=boundless)
         if min_footprint_coverage is not None:
             coverage = self._footprint_coverage(
                 valid_mask, geom, read_window, self._dataset
@@ -659,9 +864,11 @@ class OrthomosaicReader:
         Scan through the raster and yield populated image patches.
 
         The raster is traversed with a sliding window from the top-left
-        corner. Each candidate window is first evaluated using the dataset
-        mask so that expensive pixel reads are only performed for tiles with
-        an acceptable amount of valid data.
+        corner. Each candidate window is first judged by the reader's
+        ``empty_pixels`` rule. With the default rule and with a band rule
+        only the mask is read at that point, so the pixels are read just
+        for the tiles that are kept; a pixel value or a function needs the
+        pixels of every window.
 
         Args:
             patch_size:
@@ -673,7 +880,8 @@ class OrthomosaicReader:
             overlap_ratio:
                 Float between 0.0 and 1.0 representing the percentage of overlap.
             max_missing_data_ratio:
-                The maximum allowable ratio of empty/nodata pixels.
+                The maximum allowable ratio of empty pixels (see
+                ``empty_pixels`` in the class description).
             pad_edge_tiles:
                 If True, pads tiles at the edges of the map with nodata to
                 maintain a strictly uniform output array size.
@@ -763,6 +971,8 @@ class OrthomosaicReader:
         stride_x = max(1, int(width_px * (1.0 - overlap_ratio)))
         stride_y = max(1, int(height_px * (1.0 - overlap_ratio)))
 
+        needs_pixels = self._empty_rule[0] in ('color', 'function')
+
         # Iterate through the grid:
         for row_off in range(0, self._dataset.height, stride_y):
             for col_off in range(0, self._dataset.width, stride_x):
@@ -770,8 +980,12 @@ class OrthomosaicReader:
                 raster_window = Window(0, 0, self._dataset.width, self._dataset.height)
                 safe_window = requested_window.intersection(raster_window)
 
-                # Mask-first evaluation for efficiency:
-                mask = self._dataset.read_masks(1, window=safe_window)
+                # Mask-first evaluation for efficiency. Rules that look at
+                # the pixel values need the pixels before they can decide:
+                image_array = (
+                    self._dataset.read(window=safe_window) if needs_pixels else None
+                )
+                mask = self._valid_mask(safe_window, image_array)
                 if mask.size == 0:
                     continue
 
@@ -785,7 +999,8 @@ class OrthomosaicReader:
                     continue
 
                 # Read full image array only for valid patches:
-                image_array = self._dataset.read(window=safe_window)
+                if image_array is None:
+                    image_array = self._dataset.read(window=safe_window)
 
                 # Pad edge tiles to strict pixel sizes if requested:
                 if pad_edge_tiles and (

@@ -60,6 +60,49 @@ is covered instead:
        pad_edges=True,               # pad with nodata so crops keep their size
    )
 
+Choosing what counts as empty
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Some orthomosaics do not say which of their pixels are empty. A common case
+is a file exported with four bands whose fourth band holds the transparency
+but is not tagged as an alpha band: the raster's mask then reports every
+pixel as imagery, and the black margins around the flight are treated like
+any other ground. ``empty_pixels`` tells the reader what to look for instead.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - ``empty_pixels``
+     - A pixel is empty when
+   * - ``'auto'`` (default)
+     - the raster's own mask says so (nodata value, alpha band or internal
+       mask)
+   * - ``'band:4'``
+     - that band is 0, for a transparency band that is not tagged as alpha
+   * - ``0``
+     - its red, green and blue values all equal the number
+   * - ``(255, 255, 255)``
+     - each band equals the value given for it, in band order
+   * - a function
+     - the function returns ``True`` for it; it receives the pixels as an
+       array shaped ``(bands, rows, cols)`` and returns one shaped
+       ``(rows, cols)``
+   * - ``None``
+     - never, so nothing is skipped
+
+.. code-block:: python
+
+   AerialImageryExtractor('ortho.tif', save_directory='crops', empty_pixels='band:4')
+
+Ground outside the raster always counts as empty. The same setting is
+accepted by :class:`~rapidtools.processing.SAM3OrthoFeatureExtractor`, where
+it decides which tiles of a scan are skipped, and by
+:class:`~rapidtools.data_sources.OrthomosaicReader`. With ``'auto'`` and a
+band rule a tile is judged before its pixels are read; a pixel value or a
+function needs the pixels of every tile, which is slower on large rasters
+that are mostly empty.
+
 Outlining the target asset
 --------------------------
 

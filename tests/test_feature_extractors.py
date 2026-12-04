@@ -759,3 +759,45 @@ def test_building_scans_are_regularized(fake_sam, utm_raster):
         0.9 * raw[0].geometry.area
     )
     assert square[0].attributes['views'] == 1
+
+
+def test_empty_pixels_rule_reaches_the_reader(fake_sam, tmp_path):
+    """Tiles the rule calls empty are not sent to the model."""
+    # RGB raster whose transparency band is not tagged as alpha, so the
+    # file's own mask says the empty right half is valid:
+    data = np.full((4, 64, 64), 120, dtype=np.uint8)
+    data[3] = 255
+    data[:, :, 32:] = 0
+    path = tmp_path / 'untagged.tif'
+    with rasterio.open(
+        path,
+        'w',
+        driver='GTiff',
+        height=64,
+        width=64,
+        count=4,
+        dtype='uint8',
+        crs='EPSG:32611',
+        transform=from_bounds(500000, 3767000, 500064, 3767064, 64, 64),
+        alpha='unspecified',
+    ) as dst:
+        dst.write(data)
+
+    def tiles_scanned(**kwargs):
+        ext = SAM3OrthoFeatureExtractor(
+            prompt='swimming pool',
+            patch_size=32,
+            unit='pixels',
+            overlap_ratio=0.0,
+            batch_size=8,
+            **kwargs,
+        )
+        ext(path)
+        return sum(len(c['inputs']) for c in fake_sam['instance'].calls)
+
+    assert tiles_scanned() == 4
+    assert tiles_scanned(empty_pixels='band:4') == 2
+    assert tiles_scanned(empty_pixels=0) == 2
+    assert tiles_scanned(empty_pixels=None) == 4
+    with pytest.raises(ValueError, match='names band 9'):
+        tiles_scanned(empty_pixels='band:9')

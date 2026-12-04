@@ -102,7 +102,7 @@ from tqdm import tqdm
 
 from rapidtools.core import PhysicalAsset, PhysicalAssetCollection, raise_if_canceled
 from rapidtools.data_sources import OrthomosaicReader
-from rapidtools.data_sources.orthomosaic_reader import PatchGeoref
+from rapidtools.data_sources.orthomosaic_reader import EmptyPixels, PatchGeoref
 
 from .instance_fusion import ViewDetection, fuse_view_detections
 from .step import Stage
@@ -313,6 +313,15 @@ class SAM3OrthoFeatureExtractor:
             Cooperative cancellation flag checked before every tile. When set,
             :class:`~rapidtools.core.OperationCanceled` is raised. Defaults
             to ``None``.
+        empty_pixels (optional):
+            Which pixels of the raster count as empty when deciding whether
+            a tile is skipped (see ``max_missing_data_ratio``). ``'auto'``
+            trusts the file's nodata value, alpha band or internal mask;
+            ``'band:4'`` reads that band as transparency; a number or one
+            value per band names the empty color; a function returns
+            ``True`` where a pixel is empty; ``None`` scans every tile. See
+            :class:`~rapidtools.data_sources.OrthomosaicReader`. Defaults to
+            ``'auto'``.
 
     Settings left at ``None`` follow the prompt when the scan runs, so an
     extractor whose ``prompt`` is changed between scans (to reuse the loaded
@@ -360,6 +369,7 @@ class SAM3OrthoFeatureExtractor:
         neck_width_m: float | None = None,
         min_detection_rate: float | None = None,
         regularize: bool | None = None,
+        empty_pixels: EmptyPixels = 'auto',
     ):
         """
         Initialize the extractor and load the SAM 3 model once.
@@ -404,6 +414,10 @@ class SAM3OrthoFeatureExtractor:
                 prompt).
             regularize (bool | None, optional):
                 Square the footprint walls (``None``: for building prompts).
+            empty_pixels (optional):
+                Which pixels count as empty when tiles are skipped
+                (``'auto'``, ``'band:<number>'``, a pixel value, one value
+                per band, a function or ``None``).
 
         Raises:
             ValueError: If ``neck_width_m`` is negative or
@@ -426,6 +440,7 @@ class SAM3OrthoFeatureExtractor:
         self.threshold = threshold
         self.mask_threshold = mask_threshold
         self.max_missing_data_ratio = max_missing_data_ratio
+        self.empty_pixels = empty_pixels
         # Settings left at None follow the prompt (see scan_settings):
         self.overlap_ratio = overlap_ratio
         self.merge_overlaps = merge_overlaps
@@ -577,7 +592,7 @@ class SAM3OrthoFeatureExtractor:
         # for scanned_area:
         windows: dict[Hashable, BaseGeometry] = {}
 
-        with OrthomosaicReader(raster_path) as reader:
+        with OrthomosaicReader(raster_path, empty_pixels=self.empty_pixels) as reader:
             raster_footprint = self._raster_footprint(raster_path)
             tile_generator = reader.generate_tiles(
                 patch_size=self.patch_size,

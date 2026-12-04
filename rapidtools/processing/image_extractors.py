@@ -106,6 +106,7 @@ from rapidtools.data_sources.google_aerial_image_extractor import (
 )
 from rapidtools.data_sources.google_streetview import haversine_m
 from rapidtools.data_sources.mapillary_client import resolve_mapillary_token
+from rapidtools.data_sources.orthomosaic_reader import EmptyPixels
 from rapidtools.data_sources.tile_imagery_base import MAX_MERCATOR_LAT
 
 from . import outlines
@@ -161,6 +162,16 @@ class AerialImageryExtractor:
             Pad edge crops with nodata to their full size. Defaults to
             ``True`` when ``min_footprint_coverage`` is set.
             If a cropped patch exceeds this, it is discarded. Defaults to 0.2.
+        empty_pixels (optional):
+            Which pixels of the raster count as empty for
+            ``max_missing_data_ratio`` and ``min_footprint_coverage``.
+            ``'auto'`` trusts the file's nodata value, alpha band or
+            internal mask; ``'band:4'`` reads that band as transparency; a
+            number or one value per band names the empty color; a function
+            returns ``True`` where a pixel is empty; ``None`` treats no
+            pixel as empty. See
+            :class:`~rapidtools.data_sources.OrthomosaicReader`. Defaults to
+            ``'auto'``.
         overlay_asset_outline (bool, optional):
             If ``True``, draws an outline of the asset directly onto the saved
             image so a downstream model knows which asset to look at. With
@@ -251,6 +262,7 @@ class AerialImageryExtractor:
         outline_buffer: float | str = 0,
         outline_width: int | float | str = 6,
         outline_color: str | tuple[int, int, int] = 'red',
+        empty_pixels: EmptyPixels = 'auto',
     ):
         """
         Initialize the extractor configuration.
@@ -267,6 +279,10 @@ class AerialImageryExtractor:
                 patch-level nodata test and pads edge crops.
             pad_edges (bool | None, optional):
                 Pad edge crops with nodata to their full size.
+            empty_pixels (optional):
+                Which pixels count as empty (``'auto'``,
+                ``'band:<number>'``, a pixel value, one value per band, a
+                function or ``None``).
             overlay_asset_outline (bool, optional):
                 Draw the asset outline onto the saved image.
             outline_shape (str, optional):
@@ -297,6 +313,7 @@ class AerialImageryExtractor:
         self.dataset = dataset
         self.save_directory = Path(save_directory).resolve()
         self.max_missing_data_ratio = max_missing_data_ratio
+        self.empty_pixels = empty_pixels
         if min_footprint_coverage is not None and not (
             0.0 <= min_footprint_coverage <= 1.0
         ):
@@ -486,7 +503,9 @@ class AerialImageryExtractor:
             # Open the TIFF file ONCE for the current raster using the context
             # manager:
             try:
-                with OrthomosaicReader(raster_path) as reader:
+                with OrthomosaicReader(
+                    raster_path, empty_pixels=self.empty_pixels
+                ) as reader:
                     # Efficiently filter assets to only those inside the
                     # raster's extent:
                     min_lon, min_lat, max_lon, max_lat = reader.dataset_extent

@@ -52,6 +52,13 @@ Tiles larger than 1,024 pixels (a 50 m tile of a 2 cm drone orthomosaic is
 2,600 pixels across) are downsampled before they reach SAM 3, which works
 at 1,008 pixels anyway, so centimeter-resolution rasters scan quickly.
 
+Tiles that are more than 95% empty are skipped (``max_missing_data_ratio``).
+The raster's own mask decides which pixels are empty. If a raster does not
+mark its empty margins, for example because its transparency band is not
+tagged as alpha, every tile is scanned; ``empty_pixels='band:4'`` (or one of
+the other rules described in :doc:`aerial_imagery`) names the empty pixels
+so those tiles are skipped again.
+
 Finding buildings
 -----------------
 

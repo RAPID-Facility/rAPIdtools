@@ -1287,3 +1287,19 @@ def test_aerial_overlapping_rasters_keep_file_and_metadata_consistent(tmp_path):
     assert both_size == expected[props['source_raster']]
     # Sorted paths make the winner deterministic: the last raster wins.
     assert props['source_raster'] == 'b_fine.tif'
+
+
+def test_aerial_empty_pixels_rule_reaches_the_reader(raster, tmp_path):
+    """The rule decides whether a crop in the nodata strip is kept."""
+
+    def crops(label, **kwargs):
+        col = PhysicalAssetCollection(
+            [PhysicalAsset(id='nodata', geometry=_square(-118.24995, CY, 0.00003))]
+        )
+        AerialImageryExtractor(raster, tmp_path / label, **kwargs)(col)
+        return len(col['nodata'].image_assets)
+
+    assert AerialImageryExtractor(raster, tmp_path / 'x').empty_pixels == 'auto'
+    assert crops('auto') == 0
+    assert crops('black', empty_pixels=0) == 0
+    assert crops('none', empty_pixels=None) == 1

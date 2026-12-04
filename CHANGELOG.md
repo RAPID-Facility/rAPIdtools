@@ -9,6 +9,14 @@ minor releases may change public APIs.
 
 ### Added
 
+- **Saying which pixels of an orthomosaic are empty.** `OrthomosaicReader`,
+  `SAM3OrthoFeatureExtractor` and `AerialImageryExtractor` take
+  `empty_pixels`. The default `'auto'` trusts the raster's own mask as
+  before. `'band:4'` reads a band as transparency, for files whose alpha
+  band is not tagged as one and whose empty margins were therefore scanned
+  like imagery; a number or one value per band names the empty color; a
+  function returns `True` where a pixel is empty; `None` treats nothing as
+  empty. Ground outside the raster is always empty.
 - **Drone view sets that cover the whole exterior.** `DroneViewSelector`
   and `DroneImageExtractor` now pick, for every asset, the photos that
   together show all of its sides at the best resolution the flight offers,
