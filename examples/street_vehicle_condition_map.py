@@ -31,14 +31,35 @@ model again::
 Open the HTML file in a browser. The map tiles and the Leaflet library load
 from the internet; the crops are referenced relative to the HTML file, so
 keep it next to the ``crops`` folder.
+
+To share the map as a single file, build the crops into it::
+
+    python examples/street_vehicle_condition_map.py --no-classify --embed-crops
+
+The crops are then recompressed and stored inside the HTML file, which works
+without the ``crops`` folder. Expect about 13 kB per crop, so a few thousand
+vehicles make a file of tens of megabytes.
+
+A figure that belongs with the map, such as a plot of how the vehicles were
+located, can be built into the page as well. A button in the side panel then
+opens it over the map::
+
+    python examples/street_vehicle_condition_map.py --no-classify \\
+        --figure occupancy_map.png --figure-caption caption.txt \\
+        --figure-label "Occupancy map of one block"
 """
 
 # ruff: noqa: E501  (the embedded HTML template has long lines)
 import argparse
+import base64
+import html
+import io
 import json
+import mimetypes
 import os
 import sys
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -52,6 +73,8 @@ from street_detections_map import (  # noqa: E402
 
 CONDITIONS = ('burned', 'intact', 'unclear')
 ATTRIBUTE_PREFIX = 'vehicle'  # attributes become vehicle_condition, vehicle_evidence
+EMBED_QUALITY = 70  # WebP quality of the crops built into the map by --embed-crops
+EMBED_MAX_SIDE = 640  # larger crops are shrunk to this many pixels before embedding
 
 CONDITION_PROMPT = (
     'These crops come from street-view panoramas taken after a wildfire. They '
@@ -132,6 +155,20 @@ TEMPLATE = r"""<!doctype html>
     #app { grid-template-columns: 1fr; grid-template-rows: 55% 45%; }
     #side { border-left: 0; border-top: 1px solid var(--line); padding: 12px 16px; }
   }
+  .grid img.zoomable { cursor: zoom-in; }
+  #lightbox { position: fixed; inset: 0; z-index: 2000; display: none; align-items: center;
+    justify-content: center; background: rgba(0, 0, 0, 0.82); cursor: zoom-out; }
+  #lightbox.open { display: flex; }
+  #lightbox img { width: min(92vw, 92vh); height: min(92vw, 92vh); object-fit: contain; }
+  #figure-open { margin-top: 8px; }
+  #figure-box { position: fixed; inset: 0; z-index: 2000; display: none; align-items: center;
+    justify-content: center; background: rgba(0, 0, 0, 0.82); padding: 16px; box-sizing: border-box; }
+  #figure-box.open { display: flex; }
+  #figure-box figure { margin: 0; max-width: 1150px; max-height: 100%; overflow: auto; box-sizing: border-box;
+    background: #fff; color: #1b1f24; border-radius: 6px; padding: 14px 16px; }
+  #figure-box img { display: block; width: 100%; height: auto; }
+  #figure-box figcaption { font-size: 13px; line-height: 1.45; margin: 10px 0; white-space: pre-line; }
+  #figure-box button { background: #fff; color: #1b1f24; border-color: #d9dee4; }
 </style>
 </head>
 <body>
@@ -141,7 +178,7 @@ TEMPLATE = r"""<!doctype html>
     <h1>__TITLE__</h1>
     <div class="counts" id="counts"></div>
     <div class="muted" id="summary"></div>
-    <div class="controls">
+__FIGURE_BUTTON__    <div class="controls">
       <label><input type="checkbox" id="f-burned" checked> <span class="swatch burned"></span> burned</label>
       <label><input type="checkbox" id="f-intact" checked> <span class="swatch intact"></span> intact</label>
       <label><input type="checkbox" id="f-unclear" checked> <span class="swatch unclear"></span> unclear</label>
@@ -154,9 +191,11 @@ TEMPLATE = r"""<!doctype html>
       Use the left and right arrow keys to step through the vehicles in view.</div>
   </aside>
 </div>
-<script>
+<div id="lightbox"><img alt="Enlarged crop"></div>
+__FIGURE__<script>
 const DATA = __DATA__;
 const CROPS_DIR = __CROPS_DIR__;
+const CROP_INDEX = __CROP_INDEX__;   // {file: [offset, length]} into #crop-data when the crops are embedded, else null
 const ROUTES = __ROUTES__;   // [{seq, date, frames: [[lon, lat], ...]}] in capture order
 const MAPILLARY_URL = __MAPILLARY_URL__;
 const MODEL = __MODEL__;
@@ -262,6 +301,33 @@ applyFilters();
 
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 
+// Crops are files next to this page, or, when the map was built with
+// --embed-crops, base64 WebP images held in the #crop-data block at the end
+// of the page. That block is parsed after this script, so a vehicle selected
+// while the page is still loading gets its crops once loading ends.
+let cropText = null;
+function cropSrc(file) {
+  if (!CROP_INDEX) return CROPS_DIR + '/' + file;
+  const at = CROP_INDEX[file];
+  if (!at || document.readyState === 'loading') return '';
+  if (cropText === null) cropText = document.getElementById('crop-data').textContent;
+  return 'data:image/webp;base64,' + cropText.slice(at[0], at[0] + at[1]);
+}
+if (CROP_INDEX) {
+  // Browsers refuse to open a data: image in a new tab, so embedded crops
+  // are enlarged over the page instead.
+  const box = document.getElementById('lightbox');
+  document.addEventListener('DOMContentLoaded', () => { if (selected) select(selected); });
+  document.addEventListener('click', e => {
+    if (box.classList.contains('open')) { box.classList.remove('open'); return; }
+    if (e.target.matches('.grid img') && e.target.src) {
+      box.firstElementChild.src = e.target.src;
+      box.classList.add('open');
+    }
+  });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') box.classList.remove('open'); });
+}
+
 function select(id) {
   const v = DATA.find(d => d.id === id);
   if (!v) return;
@@ -293,8 +359,12 @@ function select(id) {
     const imageId = c.image_id;
     const link = imageId ? `<a href="${MAPILLARY_URL.replace('{image_id}', imageId)}" target="_blank" rel="noopener">image ${esc(imageId)}</a>` : esc(c.file);
     const cam = v.cams[i] ? ` · ${v.cams[i][2].toFixed(1)} m` : '';
-    return `<figure><a href="${esc(CROPS_DIR + '/' + c.file)}" target="_blank" rel="noopener">` +
-      `<img loading="lazy" src="${esc(CROPS_DIR + '/' + c.file)}" alt="${esc(v.id)} crop ${i + 1}"></a>` +
+    const src = esc(cropSrc(c.file));
+    const alt = `${esc(v.id)} crop ${i + 1}`;
+    const img = CROP_INDEX
+      ? `<img class="zoomable" src="${src}" alt="${alt}" title="Click to enlarge">`
+      : `<a href="${src}" target="_blank" rel="noopener"><img loading="lazy" src="${src}" alt="${alt}"></a>`;
+    return `<figure>${img}` +
       `<figcaption title="${esc(c.file)}">${link}${cam}</figcaption></figure>`;
   }).join('');
   document.getElementById('detail').className = '';
@@ -320,6 +390,15 @@ document.addEventListener('keydown', e => {
   if (e.key === 'ArrowRight') step(1);
   if (e.key === 'ArrowLeft') step(-1);
 });
+// A figure built into the page with --figure opens over the map.
+const figureBox = document.getElementById('figure-box');
+if (figureBox) {
+  document.getElementById('figure-open').onclick = () => figureBox.classList.add('open');
+  figureBox.addEventListener('click', e => {
+    if (e.target === figureBox || e.target.id === 'figure-close') figureBox.classList.remove('open');
+  });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') figureBox.classList.remove('open'); });
+}
 const wanted = new URLSearchParams(location.hash.slice(1)).get('id');
 if (wanted && markers.has(wanted)) {
   const v = DATA.find(d => d.id === wanted);
@@ -327,7 +406,7 @@ if (wanted && markers.has(wanted)) {
   select(wanted);
 }
 </script>
-</body>
+__CROP_DATA__</body>
 </html>
 """
 
@@ -454,14 +533,74 @@ def classify(
     return counts
 
 
+def _encode_crop(path: Path) -> str:
+    """One crop as a base64 WebP image, recompressed to keep the map small."""
+    from PIL import Image
+
+    with Image.open(path) as image:
+        crop = image.convert('RGB')
+    crop.thumbnail((EMBED_MAX_SIDE, EMBED_MAX_SIDE), Image.Resampling.LANCZOS)
+    buffer = io.BytesIO()
+    crop.save(buffer, 'WEBP', quality=EMBED_QUALITY, method=6)
+    return base64.b64encode(buffer.getvalue()).decode('ascii')
+
+
+def embed_crops(crops_dir: Path, files: list[str]) -> tuple[dict[str, list[int]], str]:
+    """
+    Pack crop files into one base64 string for a map that carries its own crops.
+
+    Returns where each file sits in the string, as ``[offset, length]`` by file
+    name, and the string itself.
+    """
+    with ThreadPoolExecutor() as pool:
+        encoded = list(pool.map(_encode_crop, [crops_dir / f for f in files]))
+    index: dict[str, list[int]] = {}
+    offset = 0
+    for name, text in zip(files, encoded, strict=True):
+        index[name] = [offset, len(text)]
+        offset += len(text)
+    return index, ''.join(encoded)
+
+
+def figure_markup(figure: Path, caption: str, label: str) -> tuple[str, str]:
+    """
+    The side-panel button and the overlay that show a figure built into the map.
+
+    The image is stored in the page itself. Line breaks in the caption are kept.
+    """
+    kind = mimetypes.guess_type(figure.name)[0]
+    if not kind or not kind.startswith('image/'):
+        raise ValueError(f'--figure needs an image file, got {figure}')
+    data = base64.b64encode(figure.read_bytes()).decode('ascii')
+    text = html.escape(label)
+    button = f'    <button id="figure-open">{text}</button>\n'
+    overlay = (
+        f'<div id="figure-box"><figure><img src="data:{kind};base64,{data}" alt="{text}">'
+        f'<figcaption>{html.escape(caption.strip())}</figcaption>'
+        '<button id="figure-close">Close</button></figure></div>\n'
+    )
+    return button, overlay
+
+
 def build(
     geojson_path: Path,
     crops_dir: Path,
     output: Path,
     title: str,
     token: str | None = None,
+    embed: bool = False,
+    figure: Path | None = None,
+    figure_caption: str = '',
+    figure_label: str = 'Figure',
 ) -> Counter:
-    """Write the HTML map from a classified GeoJSON; returns the condition counts."""
+    """
+    Write the HTML map from a classified GeoJSON; returns the condition counts.
+
+    With ``embed`` the crops are stored inside the HTML file, so it can be
+    shared without the crops folder. A ``figure`` is stored in the page too
+    and opens from a button named ``figure_label``, with ``figure_caption``
+    under it.
+    """
     data = json.loads(geojson_path.read_text())
     features = data['features']
     routes = (
@@ -517,15 +656,30 @@ def build(
     except ValueError:
         rel_crops = crops_dir.resolve().as_uri()
     model_name = models.most_common(1)[0][0] if models else ''
-    html = (
+    crop_index, crop_data = None, ''
+    if embed:
+        files = sorted({c['file'] for row in rows for c in row['crops']})
+        crop_index, payload = embed_crops(crops_dir, files)
+        crop_data = (
+            '<script type="application/octet-stream" id="crop-data">'
+            f'{payload}</script>\n'
+        )
+    figure_button, figure_overlay = (
+        figure_markup(figure, figure_caption, figure_label) if figure else ('', '')
+    )
+    page = (
         TEMPLATE.replace('__TITLE__', title)
+        .replace('__FIGURE_BUTTON__', figure_button)
+        .replace('__FIGURE__', figure_overlay)
         .replace('__DATA__', json.dumps(rows, separators=(',', ':')))
         .replace('__CROPS_DIR__', json.dumps(rel_crops))
+        .replace('__CROP_INDEX__', json.dumps(crop_index, separators=(',', ':')))
         .replace('__ROUTES__', json.dumps(routes, separators=(',', ':')))
         .replace('__MAPILLARY_URL__', json.dumps(MAPILLARY_IMAGE_URL))
         .replace('__MODEL__', json.dumps(model_name))
+        .replace('__CROP_DATA__', crop_data)
     )
-    output.write_text(html, encoding='utf-8')
+    output.write_text(page, encoding='utf-8')
     return counts
 
 
@@ -549,6 +703,28 @@ def main(argv=None) -> None:
         '--output', type=Path, default=DEFAULT_RUN / 'vehicle_condition_map.html'
     )
     parser.add_argument('--title', default='Street-level vehicle condition')
+    parser.add_argument(
+        '--embed-crops',
+        action='store_true',
+        help='Store the crops inside the HTML file so it can be shared on its own, '
+        'without the crops folder. They are recompressed to keep the file small.',
+    )
+    parser.add_argument(
+        '--figure',
+        type=Path,
+        default=None,
+        help='An image to build into the map, opened from a button in the side panel.',
+    )
+    parser.add_argument(
+        '--figure-caption',
+        default='',
+        help='Caption shown under the figure (or a text file holding it).',
+    )
+    parser.add_argument(
+        '--figure-label',
+        default='Figure',
+        help='Text of the button that opens the figure (default: Figure).',
+    )
     parser.add_argument(
         '--no-classify',
         action='store_true',
@@ -615,7 +791,23 @@ def main(argv=None) -> None:
     token = args.token
     if token and Path(token).is_file():
         token = Path(token).read_text().strip()
-    counts = build(args.classified, args.crops, args.output, args.title, token=token)
+    caption = args.figure_caption
+    try:
+        if caption and Path(caption).is_file():
+            caption = Path(caption).read_text(encoding='utf-8')
+    except OSError:  # a caption too long to be a file name
+        pass
+    counts = build(
+        args.classified,
+        args.crops,
+        args.output,
+        args.title,
+        token=token,
+        embed=args.embed_crops,
+        figure=args.figure,
+        figure_caption=caption,
+        figure_label=args.figure_label,
+    )
     print(f'{sum(counts.values())} vehicles mapped ({dict(counts)}) to {args.output}')
 
 

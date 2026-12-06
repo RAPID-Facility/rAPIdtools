@@ -125,6 +125,113 @@ between batches.
 (``temperature``, ``max_tokens``, ``json_mode``, ``system_instruction``) and
 translates them into each provider's own parameters.
 
+A second model for unsure answers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A fast model answers most assets well and a few badly. Instead of sending
+everything to a stronger model, you can give the analyzer one to ask about
+those few. Every asset goes to the first model. The assets whose answer is
+unsure then go to ``fallback_model`` with the same images and prompt, and its
+answer replaces the first one.
+
+.. code-block:: python
+
+   from rapidtools import AssetAnalyzer, FallbackRule
+
+   analyzer = AssetAnalyzer(
+       'gemini',
+       api_key='AIza...',
+       model_id='gemini-3.8-flash',
+       prompt='prompts/vehicle_condition.txt',
+       fallback_model='gemini-4-carbon',
+       fallback_when=FallbackRule(
+           answers={'class': ['No Data', 'No Data-Target Unclear']},
+       ),
+   )
+   vehicles = analyzer(vehicles)
+
+A model name is enough for ``fallback_model`` when the first model is given
+by provider name, and the two then share the key and the other options. To
+mix providers, such as a local Gemma 4 with a hosted model behind it, pass a
+model built with :func:`~rapidtools.models.load`.
+
+:class:`~rapidtools.processing.FallbackRule` says what makes an answer
+unsure. It has five conditions, and any one of them sends the asset to the
+second model.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 76
+
+   * - Option
+     - The asset goes to the fallback model when
+   * - ``no_answer``
+     - the first model returned nothing, because the request failed after
+       its retries, the provider refused the images or the reply was empty.
+       On by default.
+   * - ``min_confidence``
+     - the answer has a ``confidence`` field below this. Use a word
+       (``'low'``, ``'medium'``, ``'high'``, ``'very high'``) for prompts
+       that ask for one and a number such as ``0.8`` for prompts that ask
+       for a score. The default is ``'high'``, and ``None`` ignores the
+       field. ``confidence_field`` names another field.
+   * - ``answers``
+     - a field holds one of the listed values, whatever the confidence.
+   * - ``expected``
+     - a field is missing or holds a value that is not listed, which
+       catches replies that ignored the format the prompt asked for.
+   * - ``check``
+     - your function, called with the asset and the parsed answer, returns
+       a true value. A string it returns is recorded as the reason.
+
+Field names are written as the model answers them, without the attribute
+prefix and in any case. With no ``fallback_when`` the rule is the default
+one, so the second model sees the assets without an answer and those with a
+stated confidence below high.
+
+A stated confidence is a weak signal by itself. In one run over 808 aerial
+crops of vehicles the first model called 804 of its answers high confidence.
+Most of the answers worth a second look were found by the other conditions,
+above all by comparing the answer with what was already known about the
+asset. That comparison is what ``check`` is for:
+
+.. code-block:: python
+
+   def contradicts_survey(asset, answer):
+       seen_burned = asset.attributes.get('street_condition') == 'burned'
+       says_burned = answer.get('class') == 'Burned Vehicle'
+       if seen_burned and not says_burned:
+           return 'the street survey says burned'
+
+   rule = FallbackRule(check=contradicts_survey)
+
+The final answer sits under the usual attribute names whichever model gave
+it, and ``ai_model_used`` names that model. An asset that went to the second
+model carries a few more attributes.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 36 64
+
+   * - Attribute
+     - Holds
+   * - ``fallback_reason``
+     - why the first answer was unsure, e.g. ``confidence is medium, below
+       high``.
+   * - ``first_pass_model_used``
+     - the model that gave the first answer.
+   * - ``<prefix>_first_pass_<key>``
+     - the first answer, field by field, so you can see what changed.
+   * - ``fallback_unresolved``
+     - why the asset is still unsure: the second answer trips the rule as
+       well, or the second model gave none and the first answer was kept.
+       These are the assets left for a person to look at.
+
+In a job file the same options are ``fallback_model_id``,
+``fallback_backend``, ``fallback_api_key``, ``fallback_min_confidence``,
+``fallback_answers`` and ``fallback_expected`` of the ``analyze.vlm`` step
+(see :doc:`../json_interface`). A ``check`` function needs Python.
+
 Output limits
 ~~~~~~~~~~~~~
 

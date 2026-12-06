@@ -192,15 +192,18 @@ class SAM3Inference(BaseLocalInferenceModel):
         )
         self.processor = Sam3Processor.from_pretrained(self.model_id)
 
+        # Half precision halves GPU memory; a CPU computes it many times
+        # slower than full precision, so a CPU run uses the latter.
+        dtype = torch.float32 if self._runs_on_cpu(self.model_id) else torch.float16
         model_kwargs: dict[str, Any] = {
-            'dtype': torch.float16,
+            'dtype': dtype,
             'device_map': 'auto' if self.device == 'auto' else self.device,
         }
-        if load_in_4bit:
+        if self._quantize(load_in_4bit, self.model_id):
             from transformers import BitsAndBytesConfig
 
             model_kwargs['quantization_config'] = BitsAndBytesConfig(
-                load_in_4bit=True, bnb_4bit_compute_dtype=torch.float16
+                load_in_4bit=True, bnb_4bit_compute_dtype=dtype
             )
 
         self.model = Sam3Model.from_pretrained(self.model_id, **model_kwargs)
@@ -417,9 +420,12 @@ class SAM3PointInference(BaseLocalInferenceModel):
         self.model_id = model_id
         logger.info(f'Loading the point-prompt head of {self.model_id}...')
         self.processor = Sam3TrackerProcessor.from_pretrained(self.model_id)
+        self._dtype = (
+            torch.float32 if self._runs_on_cpu(self.model_id) else torch.float16
+        )
         self.model = Sam3TrackerModel.from_pretrained(
             self.model_id,
-            dtype=torch.float16,
+            dtype=self._dtype,
             device_map='auto' if self.device == 'auto' else self.device,
         )
         _warn_if_off_gpu(self.model, self.device, self.model_id)
@@ -509,7 +515,7 @@ class SAM3PointInference(BaseLocalInferenceModel):
             sizes = inputs['original_sizes']
             device = self.model.device
             tensors = {
-                key: value.to(device, dtype=torch.float16)
+                key: value.to(device, dtype=self._dtype)
                 if value.is_floating_point()
                 else value.to(device)
                 for key, value in inputs.items()

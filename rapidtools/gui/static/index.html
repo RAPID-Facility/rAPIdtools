@@ -107,6 +107,16 @@
   .radio-card.selected { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
   .radio-card b { display: block; }
   .radio-card span { color: var(--muted); font-size: 12px; }
+  .radio-cards.multi .radio-card.selected b::before { content: '✓ '; color: var(--accent); }
+  .radio-card.unavailable { background: #f4f6f9; cursor: not-allowed; }
+  .radio-card.unavailable b { color: var(--muted); }
+  .radio-card .why { display: block; margin-top: 3px; font-style: italic; }
+  .imagery-group { font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); margin: 10px 0 6px; }
+  .imagery-group:first-child { margin-top: 0; }
+  .imagery-opts > .label { margin-bottom: 6px; }
+  .inventory { margin-top: 12px; border-top: 1px dashed var(--line); padding-top: 10px; font-size: 13px; }
+  .inventory .item { margin: 6px 0; } .inventory .item b { display: block; }
+  .inventory .item span { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
   .footer-nav { display: flex; justify-content: space-between; gap: 8px; margin-top: 4px; }
   .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #eef1f6; color: var(--muted); }
   .pill.ok { background: #e3f6ea; color: var(--ok); }
@@ -318,12 +328,12 @@
       <h1>Choose your study area</h1>
       <p class="lead">Pick how you want to start: select an area on the map, load your own imagery, or download a sample dataset.</p>
       <p class="lead">To select an area, search for an address or pan and zoom, then draw a box around the region you want to analyze. Highlighted routes on the map indicate where street-level survey imagery is available.</p>
-      <p class="lead">To use your own imagery, load the files from your computer.</p>
+      <p class="lead">To use your own imagery, load a file or a whole folder from your computer.</p>
 
       <div class="card">
         <div class="choice-grid" id="start-grid">
           <button class="choice selected" data-start="area"><div class="icon">🗺️</div><div><div class="title">Select an area on the map</div><div class="desc">Draw a box, then download satellite imagery for it or discover objects along the street survey.</div></div></button>
-          <button class="choice" data-start="local"><div class="icon">💻</div><div><div class="title">Load my own imagery</div><div class="desc">A GeoTIFF that is already on this computer.</div></div></button>
+          <button class="choice" data-start="local"><div class="icon">💻</div><div><div class="title">Load my own imagery</div><div class="desc">An orthomosaic, or a folder that holds orthomosaics and drone photos.</div></div></button>
           <button class="choice" data-start="sample"><div class="icon">⬇️</div><div><div class="title">Download a UW RAPID sample</div><div class="desc">Post-event imagery such as the 2025 Eaton Fire in Altadena, CA.</div></div></button>
           <button class="choice" data-start="tacc" disabled><div class="icon">🏛️</div><div><div class="title">Get from TACC <span class="pill warn">Coming soon</span></div><div class="desc">UW RAPID datasets hosted on the DesignSafe / TACC data depot.</div></div></button>
         </div>
@@ -382,13 +392,16 @@
       <div class="card start-panel" id="start-local" data-start="local" style="display:none">
         <h2>Load from this computer</h2>
         <div class="field">
-          <label>GeoTIFF path</label>
+          <label>File or folder</label>
           <div class="row">
-            <input class="input grow" id="raster-path" placeholder="/path/to/orthomosaic.tiff">
-            <button class="btn" data-browse="raster-path" data-kind="raster">Browse…</button>
+            <input class="input grow" id="raster-path" placeholder="/path/to/orthomosaic.tiff or /path/to/deployment_folder">
+            <button class="btn" data-browse="raster-path" data-kind="raster">File…</button>
+            <button class="btn" data-browse="raster-path" data-kind="dir">Folder…</button>
           </div>
+          <div class="hint">A GeoTIFF orthomosaic, or a folder with several kinds of imagery in it. A folder is searched with its sub-folders: orthomosaics become the image to detect assets in, and oblique or nadir drone photos become imagery for analysis.</div>
         </div>
-        <button class="btn primary" id="btn-load-local">Load image</button>
+        <button class="btn primary" id="btn-load-local">Load</button>
+        <div class="inventory" id="inventory" style="display:none"></div>
       </div>
 
       <div class="card start-panel" id="start-sample" data-start="sample" style="display:none">
@@ -525,8 +538,9 @@
       </div>
 
       <div class="card">
-        <h2>Imagery for analysis</h2>
-        <div class="radio-cards" id="imagery"></div>
+        <h2>Imagery for analysis <span class="hint" style="margin:0;font-weight:500">pick one or several</span></h2>
+        <div id="imagery"></div>
+        <div class="hint" id="imagery-hint" style="margin-top:8px"></div>
         <div class="field" id="field-mly-token" style="display:none">
           <label>Mapillary access token</label>
           <div class="row">
@@ -538,6 +552,22 @@
         <details class="adv" id="imagery-adv">
           <summary>Advanced options</summary>
           <div class="body">
+        <div class="imagery-opts" id="imagery-basemap">
+          <div class="label">Satellite imagery</div>
+          <div class="row">
+            <span class="label" style="margin:0">Provider</span>
+            <div class="seg" id="basemap-provider"><button class="on" data-provider="bing">Bing</button><button data-provider="google">Google</button></div>
+            <span class="hint" id="basemap-note" style="margin:0 0 0 8px"></span>
+          </div>
+        </div>
+        <div class="imagery-opts" id="imagery-drone">
+          <div class="label">RAPID oblique imagery</div>
+          <div class="grid2">
+            <div class="field"><label>Most photos per asset</label><input class="input" type="number" id="drone-views" min="1" max="24" placeholder="blank = as many as it takes"></div>
+            <div class="field"><label>Longest crop side (px)</label><input class="input" type="number" id="drone-crop" value="2048" min="64" step="64" placeholder="blank = full resolution"></div>
+          </div>
+          <div class="hint">For each asset the photos that together show the most of its walls and roof are chosen and cropped to it.</div>
+        </div>
         <div class="imagery-opts" id="imagery-aerial">
           <details class="adv">
             <summary>Edge handling</summary>
@@ -548,6 +578,7 @@
           </details>
         </div>
         <div class="imagery-opts" id="imagery-google_streetview">
+          <div class="label">Google Street View</div>
           <div class="grid3">
             <div class="field"><label>Search radius (m)</label><input class="input" type="number" id="gsv-radius" value="50" min="5"></div>
             <div class="field"><label>Images per asset</label><input class="input" type="number" id="gsv-images" value="1" min="1" max="8"></div>
@@ -556,6 +587,7 @@
           <div class="hint">The nearest official panorama is cropped to the footprint; 0.2–0.9 trims the sky and the camera car.</div>
         </div>
         <div class="imagery-opts" id="imagery-mapillary">
+          <div class="label">RAPID street-level imagery</div>
           <div class="grid3">
             <div class="field"><label>Captured after</label><input class="input" id="mly-start" placeholder="YYYY-MM-DD"></div>
             <div class="field"><label>Captured before</label><input class="input" id="mly-end" placeholder="YYYY-MM-DD"></div>
@@ -564,6 +596,7 @@
           <div class="check"><input type="checkbox" id="mly-rapid" checked><label for="mly-rapid" style="margin:0;font-weight:500;color:var(--ink)">Only imagery uploaded by the RAPID Facility</label></div>
         </div>
         <div class="imagery-opts" id="imagery-mapillary_objects">
+          <div class="label">RAPID street-level imagery</div>
           <div class="grid3">
             <div class="field"><label>Views per object</label><input class="input" type="number" id="obj-images" value="2" min="1" max="8"></div>
             <div class="field"><label>Thumbnail size</label><select class="input" id="obj-size"><option>2048</option><option>1024</option></select></div>
@@ -617,6 +650,11 @@
               <div class="field"><label>Max output tokens</label><input class="input" type="number" id="max-tokens" value="2048" min="64" max="32768" step="64"></div>
             </div>
             <div class="check"><input type="checkbox" id="json-mode"><label for="json-mode" style="margin:0;font-weight:500;color:var(--ink)">Ask for JSON output (use with a JSON prompt format)</label></div>
+            <div class="grid2">
+              <div class="field"><label>Second model for unsure answers</label><input class="input" id="fallback-model-id" placeholder="model ID, same backend (optional)" autocomplete="off"></div>
+              <div class="field"><label>Ask it when confidence is below</label><select class="input" id="fallback-min-confidence"><option value="high" selected>High</option><option value="medium">Medium</option><option value="">Never (failed answers only)</option></select></div>
+            </div>
+            <div class="hint">Assets the first model fails on, or answers with a lower "confidence" than this, are sent to the second model, and its answer replaces the first. Leave the model empty to ask one model only.</div>
           </div>
         </details>
       </div>
@@ -934,7 +972,11 @@ Justification: [2-3 sentences citing visual evidence]`;
     unlock(2); goto(2);
     // With only a box drawn on the map there is nothing to detect in: go
     // straight to the street survey over that box.
-    if (!(S.state && S.state.raster) && M.box) {
+    const droneOnly = S.state && !S.state.raster && S.state.inventory && S.state.inventory.drone;
+    if (droneOnly) {
+      // Drone photos alone cannot be searched for assets: their locations are loaded instead.
+      const mode = $('asset-mode').querySelector('button[data-mode="load"]'); if (mode && assetMode !== 'load') mode.click();
+    } else if (!(S.state && S.state.raster) && M.box) {
       const mode = $('asset-mode').querySelector('button[data-mode="street"]'); if (mode && assetMode !== 'street') mode.click();
       const area = $('street-area').querySelector('button[data-area="box"]'); if (area && streetArea !== 'box') area.click();
     }
@@ -944,6 +986,39 @@ Justification: [2-3 sentences citing visual evidence]`;
   // ------------------------------------------------------------ step 1
   $('btn-load-local').addEventListener('click', () => run(() => api('/api/imagery/local', { path: $('raster-path').value })));
   $('btn-download-sample').addEventListener('click', () => run(() => api('/api/imagery/sample', { name: $('sample-name').value })));
+  // What a loaded folder holds: its orthomosaics (one is shown, the others
+  // can be switched to) and its drone photos.
+  function flightBox(drone) {
+    // Oblique photos look past the flight lines, so the area gets a margin of about 60 m.
+    const b = drone.bounds, dLat = 60 / 111320, dLon = dLat / Math.max(0.1, Math.cos((b[1] + b[3]) / 2 * Math.PI / 180));
+    return [b[0] - dLon, b[1] - dLat, b[2] + dLon, b[3] + dLat];
+  }
+  function showFlight(drone) { const b = flightBox(drone); setStart('local'); setPreview('map'); M.box = b; writeBox('bbox', b); writeBox('sbox', b); updateAreaCard(); fitBox(b, 0.6); }
+  function renderInventory(st) {
+    const box = $('inventory'), inv = st.inventory;
+    const html = !inv ? '' : (() => {
+      const parts = [`<div class="label">Found in ${esc(inv.root)}</div>`];
+      const orthos = inv.orthomosaics, current = st.raster ? st.raster.path : '';
+      if (orthos.length === 1) parts.push(`<div class="item"><b>Orthomosaic</b><span>${esc(orthos[0].name)} · ${orthos[0].width.toLocaleString()} × ${orthos[0].height.toLocaleString()} px</span></div>`);
+      else if (orthos.length > 1) parts.push(`<div class="item"><b>${orthos.length} orthomosaics</b><span>The one shown is used for detection and aerial crops.</span><select class="input" id="inventory-ortho" style="margin-top:4px">` + orthos.map(o => `<option value="${esc(o.path)}"${o.path === current ? ' selected' : ''}>${esc(o.name)} · ${o.width.toLocaleString()} × ${o.height.toLocaleString()} px</option>`).join('') + '</select></div>');
+      if (inv.drone) {
+        const d = inv.drone, kind = d.oblique ? 'oblique' : 'nadir';
+        parts.push(`<div class="item"><b>${d.count.toLocaleString()} ${kind} drone photos</b><span>${esc(d.folder)} · lens typically ${Math.round(90 + d.pitch_deg)}° off straight down. Available as RAPID oblique imagery in step 2.</span></div>`);
+        if (!orthos.length) parts.push(`<div class="item"><span>There is no orthomosaic with these photos. Assets are found in an image from above, so download satellite imagery over the flight, or continue and load asset locations.</span><div class="row" style="margin-top:6px"><button class="btn sm primary" id="inventory-satellite">Download satellite imagery over the flight</button><button class="btn sm" id="inventory-show">Show flight on map</button></div></div>`);
+      }
+      if (inv.other) parts.push(`<div class="item"><span>${inv.other.toLocaleString()} other photos carry no camera pose and are not used.</span></div>`);
+      return parts.join('');
+    })();
+    box.style.display = html ? '' : 'none';
+    if (box.dataset.html === html) return;
+    box.dataset.html = html; box.innerHTML = html;
+    const sel = $('inventory-ortho'); if (sel) sel.addEventListener('change', () => run(() => api('/api/imagery/local', { path: sel.value })));
+    const show = $('inventory-show'); if (show) show.addEventListener('click', () => showFlight(inv.drone));
+    const sat = $('inventory-satellite'); if (sat) sat.addEventListener('click', () => run(() => {
+      const b = flightBox(inv.drone); let z = 19; while (z > 15 && estimateTiles(b, z) > 2500) z--;
+      return api('/api/imagery/region', { provider: regionProvider, zoom: z, min_lon: b[0], min_lat: b[1], max_lon: b[2], max_lat: b[3] });
+    }));
+  }
   $('output-dir').addEventListener('change', () => run(() => api('/api/output_dir', { path: $('output-dir').value })));
   let regionProvider = 'bing', regionMode = 'bbox';
   $('region-provider').querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
@@ -992,8 +1067,10 @@ Justification: [2-3 sentences citing visual evidence]`;
     $('asset-load').style.display = assetMode === 'load' ? '' : 'none';
     $('btn-run-all').textContent = assetMode === 'street' ? 'Discover + run inference' : 'Detect + run inference';
     $('btn-detect').textContent = assetMode === 'street' ? 'Discover only' : 'Detect only';
-    if (assetMode === 'street' && imagery === 'aerial') setImagery('mapillary_objects');
-    if (assetMode !== 'street' && imagery === 'mapillary_objects') setImagery('aerial');
+    // A street survey is analyzed from its own views unless something else was picked on purpose:
+    if (assetMode === 'street' && (imagerySel.size === 1 && imagerySel.has('aerial') || !imagerySel.size)) setImagery(['mapillary']);
+    else if (assetMode !== 'street' && imagerySel.size === 1 && imagerySel.has('mapillary') && imageryAvailable(defaultImagery()[0]) === true) setImagery(defaultImagery());
+    else refreshImagery();
     updateRunButtons();
   }));
   // Both Mapillary token fields hold the same value.
@@ -1005,22 +1082,91 @@ Justification: [2-3 sentences citing visual evidence]`;
   })));
 
   // ---- imagery for analysis
-  let imagery = 'aerial';
+  // One card per kind of imagery; several can be picked, and the model is
+  // then shown the images of all of them for each asset. A card is grayed
+  // out while what it needs has not been loaded in step 1. The street-level
+  // card stands for both Mapillary sources: object crops for assets that were
+  // discovered along the survey, panoramas for everything else.
+  let imagerySel = new Set(['aerial']);
+  let basemapProvider = 'bing';
+  let imageryData = null;   // what was loaded when the selection was last matched to it
+  const IMAGERY_GROUPS = [['rapid', 'RAPID imagery'], ['public', 'Public imagery']];
   function imagerySpec(k) { return S.state && S.state.options.imagery_sources ? S.state.options.imagery_sources[k] : null; }
+  function streetAssets() { const c = S.state && S.state.collection; return assetMode === 'street' || !!(c && c.source === 'street survey'); }
+  function cardSource(k) { return k === 'mapillary' && streetAssets() ? 'mapillary_objects' : k; }
+  function imageryList() { return Object.keys(S.state.options.imagery_sources || {}).filter(k => k !== 'mapillary_objects' && imagerySel.has(k)).map(cardSource); }
+  function providerLabel(p) { const b = S.state && S.state.options.basemaps[p]; return b ? b.label : p; }
+  // true when the card can be used, else the reason it cannot.
+  function imageryAvailable(k) {
+    const st = S.state; if (!st) return true;
+    if (k === 'aerial') {
+      if (!st.raster) return 'Load an orthomosaic in step 1 to use it.';
+      if (st.raster_origin && st.raster_origin !== 'local') return `The loaded image is a ${providerLabel(st.raster_origin)} download: pick Satellite imagery for it.`;
+    }
+    if (k === 'drone' && !(st.inventory && st.inventory.drone)) return 'Load a folder of drone photos in step 1 to use it.';
+    return true;
+  }
+  function defaultImagery() {
+    const st = S.state || {};
+    if (st.raster && (!st.raster_origin || st.raster_origin === 'local')) return ['aerial'];
+    if (st.inventory && st.inventory.drone) return ['drone'];
+    if (st.raster) return ['basemap'];
+    return ['mapillary'];
+  }
   function buildImageryCards() {
     const specs = S.state.options.imagery_sources || {};
-    $('imagery').innerHTML = Object.entries(specs).map(([key, sp]) =>
-      `<button class="radio-card" data-imagery="${key}"><b>${esc(sp.label)}</b><span>${esc(sp.description)}</span></button>`).join('');
-    document.querySelectorAll('[data-imagery]').forEach(c => c.addEventListener('click', () => setImagery(c.dataset.imagery)));
+    $('imagery').innerHTML = IMAGERY_GROUPS.map(([group, title]) =>
+      `<div class="imagery-group">${title}</div><div class="radio-cards multi">` + Object.entries(specs).filter(([key, sp]) => sp.group === group && key !== 'mapillary_objects').map(([key, sp]) =>
+        `<button class="radio-card" data-imagery="${key}"><b>${esc(sp.label)}</b><span class="what">${esc(sp.description)}</span><span class="why"></span></button>`).join('') + '</div>').join('');
+    document.querySelectorAll('[data-imagery]').forEach(c => c.addEventListener('click', () => {
+      const k = c.dataset.imagery; if (imageryAvailable(k) !== true) return;
+      const next = new Set(imagerySel);
+      if (next.has(k)) { if (next.size > 1) next.delete(k); } else next.add(k);
+      setImagery([...next]);
+    }));
   }
-  function setImagery(k) {
-    const sp = imagerySpec(k); if (!sp) return;
-    imagery = k;
-    document.querySelectorAll('[data-imagery]').forEach(c => c.classList.toggle('selected', c.dataset.imagery === k));
-    document.querySelectorAll('.imagery-opts').forEach(o => o.classList.toggle('open', o.id === 'imagery-' + k));
-    $('field-mly-token').style.display = sp.needs_token ? '' : 'none';
-    $('outline-block').style.display = sp.supports_outline ? '' : 'none';
-    saveForm(); updateRunButtons();
+  function setImagery(keys) {
+    const usable = keys.filter(k => imagerySpec(k) && k !== 'mapillary_objects' && imageryAvailable(k) === true);
+    imagerySel = new Set(usable.length ? usable : defaultImagery());
+    refreshImagery(); saveForm(); updateRunButtons();
+  }
+  // Redraw the cards and option blocks for the current selection and data.
+  function refreshImagery() {
+    if (!S.state) return;
+    const st = S.state, sources = imageryList();
+    document.querySelectorAll('[data-imagery]').forEach(c => {
+      const k = c.dataset.imagery, ok = imageryAvailable(k), sp = imagerySpec(cardSource(k)) || imagerySpec(k);
+      c.classList.toggle('selected', imagerySel.has(k));
+      c.classList.toggle('unavailable', ok !== true);
+      c.setAttribute('aria-disabled', ok !== true); c.setAttribute('aria-pressed', imagerySel.has(k));
+      c.querySelector('.what').textContent = sp.description;
+      c.querySelector('.why').textContent = ok === true ? '' : ok;
+    });
+    document.querySelectorAll('.imagery-opts').forEach(o => {
+      const k = o.id.slice('imagery-'.length);
+      // Satellite crops are cut like aerial ones, so they share the edge options.
+      o.classList.toggle('open', sources.includes(k) || (k === 'aerial' && sources.includes('basemap')));
+    });
+    $('field-mly-token').style.display = sources.some(k => imagerySpec(k).needs_token) ? '' : 'none';
+    $('outline-block').style.display = sources.some(k => imagerySpec(k).supports_outline) ? '' : 'none';
+    $('basemap-provider').querySelectorAll('button').forEach(x => x.classList.toggle('on', x.dataset.provider === basemapProvider));
+    const onDisk = st.raster_origin === basemapProvider || st.detection_basemap === basemapProvider;
+    $('basemap-note').textContent = onDisk ? `Uses the ${providerLabel(basemapProvider)} image already downloaded.` : 'Downloaded over the assets when the analysis starts.';
+    const names = [...imagerySel].map(k => imagerySpec(k).label);
+    $('imagery-hint').textContent = names.length > 1 ? `The model is shown ${names.join(', ').replace(/, ([^,]*)$/, ' and $1')} together for each asset, so the prompt should say what each kind of image shows.` : '';
+  }
+  $('basemap-provider').querySelectorAll('button').forEach(b => b.addEventListener('click', () => { basemapProvider = b.dataset.provider; refreshImagery(); saveForm(); }));
+  // Called on every state update: when other imagery has been loaded the
+  // selection follows it, and a card that lost what it needs is dropped.
+  function syncImagery(first) {
+    const st = S.state, key = [st.raster ? st.raster.path : '', st.raster_origin || '', st.inventory ? st.inventory.root : ''].join('|');
+    const changed = imageryData !== null && key !== imageryData;
+    imageryData = key;
+    if (changed) {
+      if (st.raster_origin && st.raster_origin !== 'local') basemapProvider = st.raster_origin;
+      setImagery(assetMode === 'street' ? ['mapillary'] : defaultImagery());
+    } else if (first || [...imagerySel].some(k => imageryAvailable(k) !== true)) setImagery([...imagerySel]);
+    else refreshImagery();
   }
   ['threshold', 'mask-threshold'].forEach(id => {
     const upd = () => { $(id + '-out').value = num(id).toFixed(2); };
@@ -1131,15 +1277,17 @@ Justification: [2-3 sentences citing visual evidence]`;
       prompt: $('prompt').value, backend, api_key: $('api-key').value, model_id: modelId(),
       max_workers: num('max-workers'), batch_size: num('batch-size'), load_in_4bit: $('load-4bit').checked,
       temperature: num('temperature'), max_tokens: num('max-tokens'), json_mode: $('json-mode').checked,
+      fallback_model_id: $('fallback-model-id').value, fallback_min_confidence: $('fallback-min-confidence').value,
       overlay_outline: $('overlay-outline').checked,
       outline_shape: $('outline-shape').value, outline_buffer: $('outline-buffer').value,
       outline_width: $('outline-width').value, outline_color: $('outline-color').value,
-      imagery, min_footprint_coverage: $('min-coverage').value, pad_edges: $('pad-edges').checked,
+      imagery: imageryList(), basemap_provider: basemapProvider, drone_max_views: $('drone-views').value, drone_max_crop_px: $('drone-crop').value,
+      min_footprint_coverage: $('min-coverage').value, pad_edges: $('pad-edges').checked,
       street_search_radius_m: num('gsv-radius'), street_max_images: num('gsv-images'),
       street_crop_top: $('gsv-top').value, street_crop_bottom: $('gsv-bottom').value,
       mapillary_token: $('mly-token').value, mapillary_start_date: $('mly-start').value, mapillary_end_date: $('mly-end').value,
       mapillary_rapid_only: $('mly-rapid').checked,
-      mapillary_max_images: imagery === 'mapillary_objects' ? num('obj-images') : num('mly-images'),
+      mapillary_max_images: imageryList().includes('mapillary_objects') ? num('obj-images') : num('mly-images'),
       object_image_size: $('obj-size').value, object_crop_buffer: $('obj-buffer').value,
     };
   }
@@ -1163,32 +1311,33 @@ Justification: [2-3 sentences citing visual evidence]`;
     const canFind = assetMode === 'detect' || assetMode === 'street';
     const hasArea = hasRaster || (assetMode === 'street' && streetArea === 'box');
     $('btn-detect').disabled = busy || !hasArea || !canFind;
-    const needsRaster = imagery === 'aerial';
+    const needsRaster = imagerySel.has('aerial');
+    const hasDrone = !!(st.inventory && st.inventory.drone);
     $('btn-run-all').disabled = busy || !hasArea || !canFind || (needsRaster && !hasRaster);
     $('btn-infer').disabled = busy || !hasAssets || (needsRaster && !hasRaster);
     $('btn-load-geojson').disabled = busy;
     $('btn-load-local').disabled = busy; $('btn-download-sample').disabled = busy; $('btn-download-region').disabled = busy; $('btn-sample-prompt').disabled = busy;
-    $('next-1').disabled = !hasRaster && !M.box;
+    $('next-1').disabled = !hasRaster && !M.box && !hasDrone;
     updateAreaCard();
     $('next-2').disabled = !hasAssets;
-    const needsToken = assetMode === 'street' || (imagerySpec(imagery) || {}).needs_token;
+    const needsToken = assetMode === 'street' || imageryList().some(k => imagerySpec(k).needs_token);
     const hasToken = !!($('mly-token').value.trim() || $('street-token').value.trim());
-    $('run-hint').textContent = !hasArea ? (assetMode === 'street' ? 'Draw an area on the map (step 1) or load an image: either defines the survey area.' : 'Load an image in step 1 first: detection runs over its extent.') :
-      needsRaster && !hasRaster && hasAssets ? 'Aerial crops need an image from step 1. Choose a street-level imagery source instead, or load an image.' :
+    $('run-hint').textContent = !hasArea ? (assetMode === 'street' ? 'Draw an area on the map (step 1) or load an image: either defines the survey area.' : hasDrone ? 'Drone photos show assets but cannot be searched for them: download satellite imagery over the flight in step 1 to detect in, or choose “I have asset locations”.' : 'Load an image in step 1 first: detection runs over its extent.') :
+      needsRaster && !hasRaster && hasAssets ? 'Aerial crops need an image from step 1. Choose another kind of imagery, or load an image.' :
       needsToken && !hasToken ? 'A Mapillary access token is required for this imagery.' :
       assetMode === 'load' && !hasAssets ? 'Load an asset file above, then run inference.' :
       hasAssets ? `${st.collection.count} assets ready (${st.collection.source}).` : '';
   }
 
   // ------------------------------------------------------------ form persistence
-  const PERSISTED = ['assets', 'asset-size', 'threshold', 'mask-threshold', 'regularize', 'instances', 'model-id', 'model-id-custom', 'max-workers', 'batch-size', 'load-4bit', 'temperature', 'max-tokens', 'json-mode', 'overlay-outline', 'outline-shape', 'outline-buffer', 'outline-width', 'outline-color', 'prompt', 'raster-path', 'geojson-path',
+  const PERSISTED = ['assets', 'asset-size', 'threshold', 'mask-threshold', 'regularize', 'instances', 'model-id', 'model-id-custom', 'max-workers', 'batch-size', 'load-4bit', 'temperature', 'max-tokens', 'json-mode', 'fallback-model-id', 'fallback-min-confidence', 'overlay-outline', 'outline-shape', 'outline-buffer', 'outline-width', 'outline-color', 'prompt', 'raster-path', 'geojson-path',
     'street-classes', 'street-token', 'street-start', 'street-end', 'street-rapid', 'street-spacing', 'street-minobs', 'street-camera', 'street-detsource',
-    'min-coverage', 'pad-edges', 'gsv-radius', 'gsv-images', 'gsv-top', 'gsv-bottom', 'mly-token', 'mly-start', 'mly-end', 'mly-images', 'mly-rapid', 'obj-images', 'obj-size', 'obj-buffer',
+    'min-coverage', 'pad-edges', 'gsv-radius', 'gsv-images', 'gsv-top', 'gsv-bottom', 'mly-token', 'mly-start', 'mly-end', 'mly-images', 'mly-rapid', 'obj-images', 'obj-size', 'obj-buffer', 'drone-views', 'drone-crop',
     'region-zoom', 'bbox-min-lon', 'bbox-min-lat', 'bbox-max-lon', 'bbox-max-lat', 'region-geojson-path', 'sample-prompt',
     'sbox-min-lon', 'sbox-min-lat', 'sbox-max-lon', 'sbox-max-lat'];
   function saveForm() {
     try {
-      const data = { backend, assetMode, imagery, regionProvider, streetArea, startMode, source: document.querySelector('input[name=source]:checked').value };
+      const data = { backend, assetMode, imagery: [...imagerySel], basemapProvider, regionProvider, streetArea, startMode, source: document.querySelector('input[name=source]:checked').value };
       for (const id of PERSISTED) { const el = $(id); data[id] = el.type === 'checkbox' ? el.checked : el.value; }
       localStorage.setItem('rapidtools-gui-form', JSON.stringify(data));
     } catch (e) { /* storage unavailable */ }
@@ -1200,7 +1349,10 @@ Justification: [2-3 sentences citing visual evidence]`;
     if (data['model-id']) $('model-id').dataset.want = data['model-id'] === '__custom__' ? (data['model-id-custom'] || '') : data['model-id'];
     if (data.source) { const r = document.querySelector(`input[name=source][value=${data.source}]`); if (r) r.checked = true; }
     if (data.backend && backendSpec(data.backend)) backend = data.backend;
-    if (data.imagery && imagerySpec(data.imagery)) imagery = data.imagery;
+    // Older sessions saved one source; the two Mapillary sources share a card.
+    const saved = (Array.isArray(data.imagery) ? data.imagery : [data.imagery]).map(k => k === 'mapillary_objects' ? 'mapillary' : k).filter(k => imagerySpec(k));
+    if (saved.length) imagerySel = new Set(saved);
+    if (data.basemapProvider === 'bing' || data.basemapProvider === 'google') basemapProvider = data.basemapProvider;
     if (data.regionProvider) { const b = $('region-provider').querySelector(`[data-provider=${data.regionProvider}]`); if (b) b.click(); }
     if (data.assetMode) { const b = $('asset-mode').querySelector(`[data-mode=${data.assetMode}]`); if (b) b.click(); }
     if (data.streetArea) { const b = $('street-area').querySelector(`[data-area=${data.streetArea}]`); if (b) b.click(); }
@@ -1227,24 +1379,32 @@ Justification: [2-3 sentences citing visual evidence]`;
       restoreForm();
       if (st.options.shared) $('shared-note').style.display = '';
       if (st.options.data_root) $('output-dir-hint').textContent += ` Imagery and asset files can be opened from ${st.options.data_root} only.`;
-      setBackend(backend); setImagery(imagery);
+      setBackend(backend);
       // Resume where the server left off (e.g. after a page reload).
       if (st.raster) { unlock(2); if (st.collection && st.collection.count) unlock(3); goto(2); setPreview('raster'); }
       else if (st.collection && st.collection.count) { unlock(2); unlock(3); goto(3); }
     }
+    syncImagery(!prev);
+    renderInventory(st);
     // unlock steps based on state
-    if (st.raster) unlock(2);
+    if (st.raster || (st.inventory && st.inventory.drone)) unlock(2);
     if (st.collection && st.collection.count) unlock(3);
 
     // job transitions
     const job = st.job;
-    if (S.lastJob && S.lastJob.status === 'running' && job.status !== 'running') {
+    // A job can start and finish between two polls, so a finished job is also
+    // new when it is not the one seen last.
+    if (S.lastJob && job.status !== 'running' && job.status !== 'idle' && (S.lastJob.status === 'running' || S.lastJob.started_at !== job.started_at)) {
       onJobFinished(job);
       if (job.status === 'done') {
         if (job.name !== 'Prompt assistant') toast(job.message, 'ok');
         if (job.name.endsWith('+ inference') || job.name === 'Inference') { unlock(3); goto(3); }
         else if (job.name === 'Detection' || job.name === 'Street discovery') { unlock(3); }
-        else if (job.name === 'Load imagery' || job.name.startsWith('Download')) { if (S.step === 1) { unlock(2); goto(2); } setPreview('raster'); }
+        else if (job.name === 'Load imagery' || job.name.startsWith('Download')) {
+          // Drone photos without an orthomosaic stay on step 1, where the flight area can be given an image.
+          if (st.raster) { if (S.step === 1) { unlock(2); goto(2); } setPreview('raster'); }
+          else if (st.inventory && st.inventory.drone) showFlight(st.inventory.drone);
+        }
       } else if (job.status === 'error') { if (job.name !== 'Prompt assistant') toast(job.message, 'error'); }
       else toast(job.message);
     }
@@ -1658,7 +1818,7 @@ Justification: [2-3 sentences citing visual evidence]`;
     return { asset: 'building', imagery: 'aerial', objective: '', persona: '', focus: '', marking: '', steps: [], edge_cases: [],
       fields: [], rubric_title: '', rubric_field: '', rubric: [], context: '', json_output: false };
   }
-  function imageryKind() { return imagery === 'aerial' ? 'aerial' : 'street'; }
+  function imageryKind() { return ['aerial', 'basemap', 'drone'].some(k => imagerySel.has(k)) ? 'aerial' : 'street'; }
   function firstAsset() { return (assetMode === 'street' ? $('street-classes').value : $('assets').value).split(/[,;\n]/)[0].trim() || 'building'; }
   function loadSpec() {
     try { const d = JSON.parse(localStorage.getItem('rapidtools-gui-spec') || 'null'); if (d && d.fields) return d; } catch (e) { /* ignore */ }
@@ -1786,7 +1946,7 @@ Justification: [2-3 sentences citing visual evidence]`;
   $('b-rubric').addEventListener('click', (e) => { const b = e.target.closest('[data-suggest]'); if (b) askAssistant('indicators', b.dataset.suggest); });
 
   // preview (assembled on the server so text and headless use never drift)
-  function outlineFromSettings() { return { shape: $('outline-shape').value, color: $('outline-color').value, overlay: $('overlay-outline').checked && (imagerySpec(imagery) || {}).supports_outline !== false }; }
+  function outlineFromSettings() { return { shape: $('outline-shape').value, color: $('outline-color').value, overlay: $('overlay-outline').checked && imageryList().some(k => imagerySpec(k).supports_outline) }; }
   function specForServer() { return Object.assign({}, B.spec, { marking: $('b-marking-auto').checked ? '' : B.spec.marking }); }
   function schedulePreview() { saveSpec(); clearTimeout(B.timer); B.timer = setTimeout(refreshPreview, 250); }
   async function refreshPreview() {
@@ -1961,7 +2121,8 @@ Justification: [2-3 sentences citing visual evidence]`;
   const M = { open: true, provider: 'bing', z: 4.2, cx: 0, cy: 0, box: null, drag: null, draw: false, pin: null,
               tiles: new Map(), seq: new Map(), coverage: true, rapidOnly: true, style: 'lines', overview: null, overviewTimer: null,
               features: null, featVersion: 0, featAt: 0, hover: null, raf: 0, saveTimer: null,
-              layer: null, layerTimer: null, seqGen: 0, db: null, dbStatus: null, dbTimer: null };
+              layer: null, layerTimer: null, seqGen: 0, db: null, dbStatus: null, dbTimer: null,
+              loading: new Map(), zoomAt: 0, levelAt: 0, viewKey: '', viewAt: 0, settleTimer: null };
   M.cx = lonToX(-97, M.z); M.cy = latToY(38.5, M.z);
   const mapCanvas = $('map-canvas');
   try {
@@ -1987,18 +2148,68 @@ Justification: [2-3 sentences citing visual evidence]`;
     M.z = z; M.cx = lonToX(lon, z) - (ax - W / 2) / MTILE; M.cy = latToY(lat, z) - (ay - H / 2) / MTILE;
     scheduleMap(); saveMapView();
   }
-  function tileImage(z, x, y) {
-    const n = Math.pow(2, z); x = ((x % n) + n) % n; if (y < 0 || y >= n) return null;
-    const key = `${M.provider}/${z}/${x}/${y}`;
-    let img = M.tiles.get(key);
-    if (!img) {
-      img = new Image(); img.decoding = 'async';
-      img.onload = () => scheduleMap(); img.onerror = () => { img.failed = true; };
-      img.src = `/api/basemap_tile/${key}.jpg`;
-      M.tiles.set(key, img);
-      if (M.tiles.size > 1500) M.tiles.delete(M.tiles.keys().next().value);
-    }
+  // Satellite tiles. Each one is fetched through the server, which takes a
+  // fraction of a second per tile, so the map never waits for them: a view is
+  // drawn at once from whatever is already loaded (see drawStandIn) and
+  // sharpens as its own tiles arrive. Requests the view has moved away from
+  // are dropped, so the tiles of the current view are not queued behind them.
+  const BLANK_IMG = 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=';
+  function tileKey(z, x, y) { const n = Math.pow(2, z); return `${M.provider}/${z}/${((x % n) + n) % n}/${y}`; }
+  function cachedTile(z, x, y) {   // a loaded tile or null; never starts a request
+    if (y < 0 || y >= Math.pow(2, z)) return null;
+    const key = tileKey(z, x, y), img = M.tiles.get(key);
+    if (!img || !img.ready) return null;
+    M.tiles.delete(key); M.tiles.set(key, img);   // most recently used last
     return img;
+  }
+  function dropTile(key, img) {   // pointing a pending image elsewhere aborts its request
+    M.tiles.delete(key);
+    if (M.loading.delete(key)) { img.onload = img.onerror = null; img.src = BLANK_IMG; }
+  }
+  function tileNeeded(z, x, y) {
+    if (y < 0 || y >= Math.pow(2, z)) return false;
+    const old = M.tiles.get(tileKey(z, x, y));
+    return !old || (!!old.failed && Date.now() - old.failed > 15000);   // a failed tile is tried again later
+  }
+  // Ask for tiles, most wanted first. The browser collects only six at a
+  // time, so the server is told the whole list up front and downloads them
+  // side by side; each image request then finds its tile ready or on its way.
+  function requestTiles(z, list) {
+    const n = Math.pow(2, z), seen = new Set();
+    const need = list.filter(t => { const key = tileKey(z, t[0], t[1]); if (seen.has(key) || !tileNeeded(z, t[0], t[1])) return false; seen.add(key); return true; });
+    if (need.length > 1) api('/api/basemap_prefetch', { provider: M.provider, z, tiles: need.map(t => [((t[0] % n) + n) % n, t[1]]) }).catch(() => { /* the tiles are still requested one by one */ });
+    for (const t of need) requestTile(z, t[0], t[1]);
+  }
+  function requestTile(z, x, y) {
+    const key = tileKey(z, x, y);
+    const img = new Image(); img.decoding = 'async';
+    img.onload = () => { img.ready = true; M.loading.delete(key); scheduleMap(); };
+    img.onerror = () => { img.failed = Date.now(); M.loading.delete(key); };
+    img.src = `/api/basemap_tile/${key}.jpg`;
+    M.tiles.delete(key); M.tiles.set(key, img); M.loading.set(key, img);
+    while (M.tiles.size > 1500) { const [k, v] = M.tiles.entries().next().value; dropTile(k, v); }
+  }
+  // The ground of a tile that has not arrived yet, from a level that has:
+  // the nearest coarser tile stretched over it, or else finer tiles shrunk
+  // into it. Zooming in or out therefore shows imagery straight away.
+  function drawStandIn(ctx, L, tx, ty, px, py, size) {
+    for (let up = 1; up <= 8 && L - up >= 1; up++) {
+      const f = Math.pow(2, up), ax = Math.floor(tx / f), ay = Math.floor(ty / f);
+      const img = cachedTile(L - up, ax, ay); if (!img) continue;
+      const sw = img.naturalWidth / f, sh = img.naturalHeight / f;
+      ctx.drawImage(img, (tx - ax * f) * sw, (ty - ay * f) * sh, sw, sh, px, py, size + 0.6, size + 0.6);
+      return;
+    }
+    ctx.fillStyle = '#16232f'; ctx.fillRect(px, py, size - 1, size - 1);
+    const top = maxZoom();
+    for (let down = 1; down <= 2 && L + down <= top; down++) {
+      const f = Math.pow(2, down), part = size / f; let hit = 0;
+      for (let j = 0; j < f; j++) for (let i = 0; i < f; i++) {
+        const img = cachedTile(L + down, tx * f + i, ty * f + j); if (!img) continue;
+        ctx.drawImage(img, px + i * part, py + j * part, part + 0.6, part + 0.6); hit++;
+      }
+      if (hit) return;
+    }
   }
   function scheduleMap() { if (!M.open || M.raf) return; M.raf = requestAnimationFrame(() => { M.raf = 0; drawMap(); }); }
   function drawMap() {
@@ -2009,15 +2220,47 @@ Justification: [2-3 sentences citing visual evidence]`;
     ctx.fillStyle = '#0c1620'; ctx.fillRect(0, 0, W, H);
     // Satellite tiles from the nearest integer level, scaled for fractional zoom:
     const L = Math.min(maxZoom(), Math.max(1, Math.round(M.z))), k = Math.pow(2, M.z - L), size = MTILE * k;
-    const x0 = Math.floor((M.cx - W / 2 / MTILE) / k), x1 = Math.ceil((M.cx + W / 2 / MTILE) / k), y0 = Math.floor((M.cy - H / 2 / MTILE) / k), y1 = Math.ceil((M.cy + H / 2 / MTILE) / k);
+    const x0 = Math.floor((M.cx - W / 2 / MTILE) / k), x1 = Math.ceil((M.cx + W / 2 / MTILE) / k) - 1, y0 = Math.floor((M.cy - H / 2 / MTILE) / k), y1 = Math.ceil((M.cy + H / 2 / MTILE) / k) - 1;
     ctx.imageSmoothingEnabled = true;
-    // One ring of tiles beyond the view is requested too, so a pan finds them ready.
-    for (let ty = y0 - 1; ty <= y1 + 1; ty++) for (let tx = x0 - 1; tx <= x1 + 1; tx++) {
-      const img = tileImage(L, tx, ty); if (!img) continue;
+    const wanted = new Set(), missing = [];
+    for (let ty = y0; ty <= y1; ty++) for (let tx = x0; tx <= x1; tx++) {
       const px = (tx * k - M.cx) * MTILE + W / 2, py = (ty * k - M.cy) * MTILE + H / 2;
-      if (img.complete && img.naturalWidth) ctx.drawImage(img, px, py, size + 0.6, size + 0.6);
-      else { ctx.fillStyle = '#16232f'; ctx.fillRect(px, py, size - 1, size - 1); }
+      const img = cachedTile(L, tx, ty);
+      if (img) ctx.drawImage(img, px, py, size + 0.6, size + 0.6);
+      else { drawStandIn(ctx, L, tx, ty, px, py, size); missing.push([tx, ty, Math.hypot(px + size / 2 - W / 2, py + size / 2 - H / 2)]); }
+      wanted.add(tileKey(L, tx, ty));
     }
+    // One ring of tiles beyond the view is kept too, so a pan finds them ready.
+    const ring = [];
+    for (let ty = y0 - 1; ty <= y1 + 1; ty++) for (let tx = x0 - 1; tx <= x1 + 1; tx++) {
+      if (tx >= x0 && tx <= x1 && ty >= y0 && ty <= y1) continue;
+      wanted.add(tileKey(L, tx, ty)); ring.push([tx, ty]);
+    }
+    // So are the few much coarser tiles over the same ground: a zoom-out is
+    // drawn from them until its own tiles arrive.
+    const coarser = [];
+    for (const up of [2, 4, 6]) {
+      if (L - up < 1) break;
+      const f = Math.pow(2, up), list = [];
+      for (let ty = Math.floor(y0 / f); ty <= Math.floor(y1 / f); ty++) for (let tx = Math.floor(x0 / f); tx <= Math.floor(x1 / f); tx++) { wanted.add(tileKey(L - up, tx, ty)); list.push([tx, ty]); }
+      coarser.push([L - up, list]);
+    }
+    for (const [key, img] of [...M.loading]) if (!wanted.has(key)) dropTile(key, img);
+    // While the wheel is turning the view passes through levels it will not
+    // stay at, so tiles are requested once it rests (or lingers on a level):
+    // the middle of the view first. The ring and the coarser tiles wait until
+    // the view is complete and has stayed put for a moment, or is being
+    // dragged, so that they do not take bandwidth from a view the user is
+    // still zooming toward.
+    const now = performance.now(), view = `${M.provider}|${M.z}|${M.cx}|${M.cy}`;
+    if (view !== M.viewKey) { M.viewKey = view; M.viewAt = now; }
+    let wait = 0;
+    if (now - M.zoomAt <= 140 && now - M.levelAt <= 400) wait = Math.min(141 - (now - M.zoomAt), 401 - (now - M.levelAt));
+    else if (missing.length) { missing.sort((a, b) => a[2] - b[2]); requestTiles(L, missing); }
+    else if ((M.drag && M.drag.kind === 'pan') || now - M.viewAt > 700) { requestTiles(L, ring); for (const [level, list] of coarser) requestTiles(level, list); }
+    else wait = 701 - (now - M.viewAt);
+    clearTimeout(M.settleTimer);
+    if (wait) M.settleTimer = setTimeout(scheduleMap, Math.max(10, wait));
     drawLayer(ctx, W, H, dpr);
     if (M.pin) { const [px, py] = geoToPx(M.pin[0], M.pin[1]); ctx.fillStyle = '#ff3b3b'; ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(px, py - 9, 7, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); ctx.beginPath(); ctx.moveTo(px - 5, py - 5); ctx.lineTo(px, py + 4); ctx.lineTo(px + 5, py - 5); ctx.closePath(); ctx.fill(); }
     const box = M.drag && M.drag.kind === 'box' ? M.drag.box : M.box;
@@ -2381,7 +2624,11 @@ Justification: [2-3 sentences citing visual evidence]`;
     if (d.kind === 'pan') saveMapView();
     scheduleMap();
   });
-  mapCanvas.addEventListener('wheel', (e) => { e.preventDefault(); const r = mapCanvas.getBoundingClientRect(); setZoom(M.z - e.deltaY * 0.003, e.clientX - r.left, e.clientY - r.top); }, { passive: false });
+  mapCanvas.addEventListener('wheel', (e) => {
+    e.preventDefault(); const r = mapCanvas.getBoundingClientRect(), before = Math.round(M.z);
+    setZoom(M.z - e.deltaY * 0.003, e.clientX - r.left, e.clientY - r.top);
+    M.zoomAt = performance.now(); if (Math.round(M.z) !== before) M.levelAt = M.zoomAt;
+  }, { passive: false });
   mapCanvas.addEventListener('dblclick', (e) => { const r = mapCanvas.getBoundingClientRect(); setZoom(M.z + 1, e.clientX - r.left, e.clientY - r.top); });
   window.addEventListener('resize', () => scheduleMap());
   document.addEventListener('keydown', (e) => { if (M.open && e.key === 'Escape' && M.draw) setDrawMode(false); });

@@ -22,13 +22,16 @@ Step 1: the place and its imagery
 ---------------------------------
 
 The interface opens on a map. Step 1 asks how you want to start: **select an
-area on the map**, **load your own imagery** (a GeoTIFF on this computer) or
-**download a UW RAPID sample**. Only the panel for the option you pick is
+area on the map**, **load your own imagery** (a GeoTIFF or a folder on this
+computer) or **download a UW RAPID sample**. Only the panel for the option you pick is
 shown.
 
 The map draws Bing or Google satellite tiles as you pan and zoom, the way a
 desktop GIS draws a basemap. The tiles come through the server, so no key
-is needed. On top of them, cyan lines show where Mapillary has street-level
+is needed. Zooming never waits for them: the view is drawn at once from the
+imagery already loaded, stretched or shrunk to fit, and sharpens within a
+second or so as the tiles of the new level arrive. Levels you only scroll
+through are not downloaded. On top of the tiles, cyan lines show where Mapillary has street-level
 imagery: by default only the surveys uploaded by the UW RAPID Facility, or
 those of every contributor once you turn off *RAPID surveys only*. *Heat*
 switches the lines to a glowing density view. The layer panel is at the top
@@ -48,6 +51,20 @@ used instead. The panel offers two ways forward:
   change it. The tile count is checked before anything downloads.
 - **Discover street-level objects here** goes straight to step 2 with the
   box as the survey area, so you do not need an aerial image at all.
+
+*Load my own imagery* takes one orthomosaic or a whole folder. A folder is
+searched together with its sub-folders and sorted by what it holds. Every
+georeferenced TIFF is an orthomosaic. The largest one is shown and used for
+detection, and you can switch to another from the list under the *Load*
+button. Photos that carry the pose of the camera, as a DJI aircraft or the
+PPK logger of a survey camera writes it, are drone photos. They become
+available as oblique imagery in step 2. Photos without a pose are listed and
+left alone.
+
+A folder of drone photos without an orthomosaic can still be used. Assets
+are found in an image from above, so the panel offers to download satellite
+imagery over the flight. You can also continue and load asset locations
+from a GeoJSON file.
 
 Whichever way you start, the image stays on screen for the rest of the
 session. It streams full-resolution pixels as you zoom in, so you can
@@ -73,13 +90,45 @@ Step 2 has three cards.
   *RAPID token* fills in the one the examples use.
 - Load a GeoJSON file with the asset locations.
 
-**Imagery for analysis.** This decides what the model sees: aerial crops of
-the loaded image (with ``min_footprint_coverage`` and edge padding), Google
-Street View panoramas cropped to each footprint (no key needed), Mapillary
-panoramas of each footprint, or the closest Mapillary views of each
-discovered object. Where an outline can be drawn on the crop, you choose its
-shape (the geometry, its bounding box, corner brackets and so on), buffer,
-width and color.
+**Imagery for analysis.** This decides what the model sees. Pick one kind
+of imagery or several. With several, the model is shown the images of all
+of them for each asset, so the prompt should say what each kind shows. A
+card is grayed out, with the reason on it, until what it needs has been
+loaded in step 1, and the selection follows what you load: an orthomosaic
+selects aerial crops, and a folder of drone photos alone selects them.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 26 34 40
+
+   * - Imagery
+     - Comes from
+     - What the model gets
+   * - RAPID aerial imagery
+     - The orthomosaic loaded in step 1
+     - A crop around each asset, with ``min_footprint_coverage`` and edge
+       padding
+   * - RAPID street-level imagery
+     - A Mapillary street survey (token)
+     - Panoramas of each footprint, or the closest views of each object
+       that was discovered along the survey
+   * - RAPID oblique imagery
+     - The drone photos of a folder loaded in step 1
+     - The photos that together show the most of each asset's walls and
+       roof, cropped to it
+   * - Satellite imagery
+     - Bing or Google, no key
+     - A crop around each asset. An image of the same provider that is
+       already downloaded is reused. Otherwise the tiles over the assets are
+       fetched when the analysis starts
+   * - Google Street View
+     - The nearest official panorama, no key
+     - The panorama cropped to each footprint
+
+Where an outline can be drawn on the crop, you choose its shape (the
+geometry, its bounding box, corner brackets and so on), buffer, width and
+color. Drone crops are always marked with corner brackets, in the color you
+choose.
 
 **Analysis model and prompt.** Every analysis model in rAPIdtools is
 available: the Gemini, Claude, OpenAI, Muse Spark and Qwen APIs; Gemma 4,
@@ -88,7 +137,11 @@ vision-language checkpoint, optionally loaded in 4-bit. *Fetch models* lists
 the model IDs your key can reach. Temperature, output length and JSON mode
 are under *Advanced options*. The output length follows the selected model
 (2,048 tokens for most, 32,768 for Gemini 4, whose thinking counts against
-the limit) until you type your own value. The prompt can come from a file,
+the limit) until you type your own value. *Advanced options* also takes a
+second model of the same backend for unsure answers: assets the first model
+fails on, or answers with a confidence below the level you pick, are sent to
+it and its answer replaces the first (see
+:doc:`user_guide/vision_language_models`). The prompt can come from a file,
 from the sample library (aerial damage, street-level damage, street-level
 recovery) or from the prompt builder described below.
 
@@ -189,6 +242,24 @@ when the server sits behind a proxy or tunnel. Without a relay, the bar
 accepts webhook URLs only and says so. A webhook receives a JSON body with a
 ``text`` field plus the job name, status, message, run time, result files
 and a link back.
+
+With and without a GPU
+----------------------
+
+Detection and the local analysis models use the GPU of the machine the
+server runs on. You do not have to choose: when the machine has a GPU it is
+used, and when it has none the same models run on the CPU. The log then
+says so, and the models are loaded in full precision and without 4-bit
+quantization, since both of those settings only help on a GPU.
+
+A CPU is much slower. Detecting buildings in a 170 m square of 30 cm
+imagery took 15 seconds on a laptop GPU and 24 minutes on the 16 cores of
+the same laptop, about 30 seconds per image patch. The results are close
+but not identical, because the GPU run uses 4-bit weights and the CPU run
+the full ones: the two runs found 41 and 50 buildings. Small areas and
+asset files you load yourself are practical on a CPU, and so is analysis
+through the Gemini, Claude or OpenAI APIs, which needs no local hardware.
+Large local language models are not.
 
 Sharing with colleagues
 -----------------------
@@ -321,6 +392,11 @@ Other endpoints
 - ``GET /api/geocode?q=`` answers the address search, through
   OpenStreetMap's Nominatim.
 - ``GET /api/geo_overlay`` returns the assets in WGS84 for the map.
+- ``GET /api/basemap_tile/<provider>/<z>/<x>/<y>.jpg`` serves one satellite
+  tile. ``POST /api/basemap_prefetch`` with
+  ``{"provider": ..., "z": ..., "tiles": [[x, y], ...]}`` starts downloading
+  the tiles of a view, 16 at a time. The map sends it before asking for the
+  tiles themselves, because a browser collects only six at once.
 - ``POST /api/notify`` with ``{"target": ...}`` arms a notification for the
   running (or next) job. ``GET /api/state`` reports it under ``notify``,
   together with the result of the last delivery.

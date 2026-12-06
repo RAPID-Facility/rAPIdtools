@@ -65,6 +65,7 @@ from rapidtools.models import base as base_mod
 from rapidtools.models import gemma4 as gemma4_mod
 from rapidtools.models import hf_vision as hf_mod
 from rapidtools.models import llama as llama_mod
+from rapidtools.models import local_base as local_base_mod
 from rapidtools.models import sam3 as sam3_mod
 from rapidtools.models.base import BaseInferenceModel, ModelOutput
 from rapidtools.models.local_base import BaseLocalInferenceModel
@@ -156,6 +157,12 @@ class FakeModel:
         batch, length = kwargs['input_ids'].shape
         new = torch.arange(1, self.new_tokens + 1).repeat(batch, 1)
         return torch.cat([kwargs['input_ids'], new], dim=1)
+
+
+@pytest.fixture(autouse=True)
+def with_gpu(monkeypatch):
+    """Loaders are tested as on a machine with a GPU unless a test says otherwise."""
+    monkeypatch.setattr(local_base_mod, 'gpu_available', lambda: True)
 
 
 @pytest.fixture
@@ -577,7 +584,8 @@ def test_gemma4_loading(fake_hf, caplog, monkeypatch):
     assert model.model_id == gemma4_mod.GEMMA4_DEFAULT_MODEL
     assert fake_hf[-1].kwargs == {'dtype': 'auto', 'device_map': 'auto'}
     Gemma4Inference(device='cpu')
-    assert fake_hf[-1].kwargs == {'dtype': 'auto'} and fake_hf[
+    # A CPU run loads full precision, not the checkpoint's half precision:
+    assert fake_hf[-1].kwargs == {'dtype': torch.float32} and fake_hf[
         -1
     ].device == torch.device('cpu')
     with caplog.at_level('WARNING'):
@@ -799,6 +807,52 @@ def test_sam3_loading_options(fake_sam):
     sam = SAM3Inference(device='cuda:1', load_in_4bit=True)
     assert sam.model.kwargs['device_map'] == 'cuda:1'
     assert 'quantization_config' in sam.model.kwargs
+
+
+def test_models_without_a_gpu_load_for_the_cpu(
+    fake_sam, fake_tracker, fake_hf, monkeypatch, caplog
+):
+    """Without a GPU, 'auto' means the CPU: full precision and no 4-bit."""
+    monkeypatch.setattr(local_base_mod, 'gpu_available', lambda: False)
+    with caplog.at_level(logging.INFO):
+        sam = SAM3Inference(load_in_4bit=True)
+    assert sam.device == 'cpu'
+    assert sam.model.kwargs == {'dtype': torch.float32, 'device_map': 'cpu'}
+    assert 'No GPU was found, so facebook/sam3 runs on the CPU' in caplog.text
+    assert 'without 4-bit quantization' in caplog.text
+    assert caplog.text.count('No GPU was found') == 1  # said once per model
+
+    points = sam3_mod.SAM3PointInference()
+    assert points.model.kwargs == {'dtype': torch.float32, 'device_map': 'cpu'}
+    assert points._dtype == torch.float32
+
+    LlamaVisionInference(load_in_4bit=True)
+    assert fake_hf[-1].kwargs == {'device_map': 'cpu', 'dtype': torch.float32}
+    Gemma4Inference()
+    assert fake_hf[-1].kwargs == {'dtype': torch.float32}
+    HFVisionInference('org/m', load_in_4bit=True)
+    assert fake_hf[-1].kwargs == {'dtype': torch.float32, 'trust_remote_code': False}
+
+    # A GPU asked for by name is not second-guessed, and neither is its 4-bit:
+    sam = SAM3Inference(device='cuda:0', load_in_4bit=True)
+    assert sam.model.kwargs['dtype'] == torch.float16
+    assert 'quantization_config' in sam.model.kwargs
+    # A CPU asked for by name gets the same settings without the note:
+    caplog.clear()
+    sam = SAM3Inference(device='cpu')
+    assert sam.model.kwargs == {'dtype': torch.float32, 'device_map': 'cpu'}
+    assert 'No GPU was found' not in caplog.text
+
+
+def test_gpu_available(monkeypatch):
+    monkeypatch.undo()  # the real function, not the fixture's stand-in
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    assert local_base_mod.gpu_available() is True
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    monkeypatch.setattr(torch.backends.mps, 'is_available', lambda: True)
+    assert local_base_mod.gpu_available() is True
+    monkeypatch.setattr(torch.backends.mps, 'is_available', lambda: False)
+    assert local_base_mod.gpu_available() is False
 
 
 def test_sam3_cpu_fallback_is_reported(fake_sam, monkeypatch, caplog):

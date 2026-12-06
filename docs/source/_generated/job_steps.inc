@@ -286,7 +286,7 @@ detect.street
 analyze.vlm
 ~~~~~~~~~~~
 
-**Analyze assets with a vision-language model.** Gathers imagery of every asset (aerial crops of a raster, Google Street View, Mapillary panoramas or Mapillary object crops) and asks a vision-language model the prompt about each one. The answers become attributes of the assets. Assets that already carry attributes keep them, so two models can be run one after the other on the same file.
+**Analyze assets with a vision-language model.** Gathers imagery of every asset (aerial crops of a raster, satellite crops, drone photos, Google Street View, Mapillary panoramas or Mapillary object crops, alone or together) and asks a vision-language model the prompt about each one. The answers become attributes of the assets. Assets that already carry attributes keep them, so two models can be run one after the other on the same file.
 
 *Inputs*
 
@@ -306,6 +306,14 @@ analyze.vlm
      - raster
      - no
      - The orthomosaic to crop. Required for the "aerial" imagery source only.
+   * - ``drone_images``
+     - file
+     - no
+     - A folder of drone photos, searched with its sub-folders. Required for the "drone" imagery source only. Orthomosaics and photos without a camera pose in it are ignored.
+   * - ``basemap_raster``
+     - raster
+     - no
+     - A stitched satellite GeoTIFF for the "basemap" imagery source to crop. Without it the tiles over the assets are downloaded.
 
 *Parameters*
 
@@ -357,6 +365,30 @@ analyze.vlm
      - boolean
      - ``true``
      - Load a local model with 4-bit quantization (less GPU memory).
+   * - ``fallback_model_id``
+     - string
+     - ``""``
+     - A second model for the answers the first one is not sure of: it is asked about those assets again and its answer replaces the first. Empty asks one model only, unless fallback_backend is set.
+   * - ``fallback_backend``
+     - string
+     - ``""``
+     - Provider of the fallback model. Empty means the same backend; with another backend and no fallback_model_id, that backend's default model is used. One of: ``""``, ``"gemini"``, ``"claude"``, ``"openai"``, ``"muse_spark"``, ``"qwen"``, ``"gemma4"``, ``"llama"``, ``"muse_glimmer"``, ``"qwen_vl"``, ``"hf"``.
+   * - ``fallback_api_key``
+     - string (secret)
+     - ``""``
+     - API key of the fallback backend. Empty reuses api_key when the backend is the same.
+   * - ``fallback_min_confidence``
+     - number or string or null
+     - ``"high"``
+     - An answer whose "confidence" field is below this goes to the fallback model: a word ("low", "medium", "high", "very high") for prompts that ask for one, or a number such as 0.8. null ignores the confidence.
+   * - ``fallback_answers``
+     - object or null
+     - ``null``
+     - Answers that go to the fallback model whatever their confidence, as lists of values per answer field, e.g. {"class": ["No Data", "Unclear"]}.
+   * - ``fallback_expected``
+     - object or null
+     - ``null``
+     - The only values an answer field may hold, as lists per field; an answer with another value, or without the field, goes to the fallback model.
    * - ``overlay_asset_outline``
      - boolean
      - ``true``
@@ -386,9 +418,9 @@ analyze.vlm
      - ``true``
      - Show the model only the crops gathered by this step, not images already attached to the assets.
    * - ``imagery``
-     - string
+     - string or list of strings
      - ``"aerial"``
-     - Where the imagery of each asset comes from. One of: ``"aerial"``, ``"google_streetview"``, ``"mapillary"``, ``"mapillary_objects"``.
+     - Where the imagery of each asset comes from: one source, or a list of sources whose images the model is shown together. One of: ``"aerial"``, ``"mapillary"``, ``"mapillary_objects"``, ``"drone"``, ``"basemap"``, ``"google_streetview"``.
    * - ``min_footprint_coverage``
      - number or null
      - ``null``
@@ -437,6 +469,22 @@ analyze.vlm
      - number or string
      - ``"25%"``
      - Mapillary object crops: margin around the object, as a percentage ("25%"), pixels or a distance ("1 m").
+   * - ``drone_max_views``
+     - integer or null
+     - ``null``
+     - Drone photos: most photos per asset. null keeps as many as it takes to show what the flight captured of the asset. Must be at least 1.
+   * - ``drone_max_crop_px``
+     - integer or null
+     - ``2048``
+     - Drone photos: crops whose longer side exceeds this many pixels are scaled down to it. null keeps the resolution of the photo. Must be at least 64.
+   * - ``basemap_provider``
+     - string
+     - ``"bing"``
+     - Satellite crops: the tile provider. One of: ``"bing"``, ``"google"``.
+   * - ``basemap_zoom``
+     - integer
+     - ``19``
+     - Satellite crops: tile zoom level. A lower level is used when the assets span more tiles than one download allows. Must be at least 10 and at most 21.
 
 *Outputs*
 

@@ -40,6 +40,7 @@ Pipeline and analysis
    Stage
    PipelineStep
    AssetAnalyzer
+   FallbackRule
    RateLimitPolicy
    DetectionVerifier
    DuplicateResolver

@@ -340,6 +340,8 @@ def test_param_coercion():
     assert Param('n', 'number_pair', '').coerce([0, 1]) == (0.0, 1.0)
     assert Param('n', 'number_or_string', '').coerce('2 m') == '2 m'
     assert Param('n', 'string_list', '').coerce(['a']) == ['a']
+    either = Param('n', 'string_or_list', '', choices=('a', 'b'))
+    assert either.coerce('a') == 'a' and either.coerce(['b', 'a']) == ['b', 'a']
     assert Param('n', 'object', '').coerce({'a': 1}) == {'a': 1}
     assert Param('n', 'boolean', '', nullable=True).coerce(None) is None
     assert Param('n', 'string', '', choices=lambda: ('a',)).options() == ('a',)
@@ -352,6 +354,9 @@ def test_param_coercion():
         ('number_or_string', None),
         ('number_or_string', [1]),
         ('string_list', []),
+        ('string_or_list', []),
+        ('string_or_list', 3),
+        ('string_or_list', ['a', 3]),
         ('string_list', 'a, b'),
         ('string_list', ['a', ' ']),
         ('number_pair', [1]),
@@ -361,6 +366,8 @@ def test_param_coercion():
         with pytest.raises(ValueError, match='^n must'):
             Param('n', kind, '').coerce(bad)
     bounded = Param('n', 'number', '', minimum=0, maximum=1)
+    with pytest.raises(ValueError, match='one or several of'):
+        Param('n', 'string_or_list', '', choices=('a', 'b')).coerce(['a', 'c'])
     with pytest.raises(ValueError, match='at least 0'):
         bounded.coerce(-0.1)
     with pytest.raises(ValueError, match='at most 1'):
@@ -419,6 +426,8 @@ def test_param_defaults_match_the_workflow_settings():
         'max_lon',
         'max_lat',
         'detect_in_recon_imagery',  # legacy spelling of basemap='recon'
+        'drone_dir',
+        'basemap_raster',
     }
     for name, settings_class in pairs.items():
         fields = {f.name: f for f in dataclasses.fields(settings_class)}
@@ -861,6 +870,12 @@ def test_step_catalog():
     assert analyze['api_key']['secret'] is True
     assert analyze['street_vertical_crop']['default'] == [0.0, 1.0]
     assert 'gemini' in analyze['backend']['choices']
+    assert analyze['fallback_model_id']['default'] == ''
+    assert analyze['fallback_backend']['choices'][0] == ''
+    assert 'gemini' in analyze['fallback_backend']['choices']
+    assert analyze['fallback_api_key']['secret'] is True
+    assert analyze['fallback_min_confidence']['default'] == 'high'
+    assert analyze['fallback_answers']['kind'] == 'object'
     assert analyze['min_footprint_coverage']['maximum'] == 1
     assert catalog['detect.aerial']['inputs'][0] == {
         'name': 'raster',

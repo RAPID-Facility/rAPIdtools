@@ -492,6 +492,67 @@ def test_analyze_gemma4_passes_batch_size(patched, raster, tmp_path):
     assert 'api_key' not in kwargs
 
 
+def test_analyze_builds_a_fallback_model_for_unsure_answers(patched, raster, tmp_path):
+    from rapidtools.gui.workflow import MODEL_BACKENDS
+    from rapidtools.processing import FallbackRule
+
+    base = {'raster_path': raster, 'output_dir': tmp_path, 'prompt': 'p'}
+    wf = AssetAnalysisWorkflow()
+
+    # No fallback unless one is named:
+    wf.analyze(_collection('car'), InferenceSettings(**base, api_key='k'))
+    assert FakeAnalyzer.created[-1].kwargs['fallback_model'] is None
+    assert FakeAnalyzer.created[-1].kwargs['fallback_when'] is None
+
+    # Another model of the same backend shares its key:
+    wf.analyze(
+        _collection('car'),
+        InferenceSettings(
+            **base,
+            api_key='k',
+            model_id='gemini-3.8-flash',
+            fallback_model_id=' gemini-4-carbon ',
+            fallback_min_confidence='medium',
+            fallback_answers={'class': ['No Data']},
+        ),
+    )
+    kwargs = FakeAnalyzer.created[-1].kwargs
+    fallback = kwargs['fallback_model']
+    assert (fallback.provider, fallback.model_id) == ('gemini', 'gemini-4-carbon')
+    assert fallback.kwargs['api_key'] == 'k'
+    assert kwargs['model_id'] == 'gemini-3.8-flash'
+    assert kwargs['fallback_when'] == FallbackRule(
+        min_confidence='medium', answers={'class': ['No Data']}
+    )
+
+    # A local model first, a hosted one for what it is not sure of:
+    wf.analyze(
+        _collection('car'),
+        InferenceSettings(
+            **base,
+            backend='gemma4',
+            fallback_backend='claude',
+            fallback_api_key='c-key',
+            fallback_min_confidence=None,
+            fallback_expected={'class': ['Burned', 'Intact']},
+        ),
+    )
+    kwargs = FakeAnalyzer.created[-1].kwargs
+    fallback = kwargs['fallback_model']
+    assert fallback.provider == 'claude'
+    assert fallback.model_id == MODEL_BACKENDS['claude']['default_model']
+    assert fallback.kwargs['api_key'] == 'c-key'
+    assert kwargs['fallback_when'] == FallbackRule(
+        min_confidence=None, expected={'class': ['Burned', 'Intact']}
+    )
+
+    with pytest.raises(ValueError, match='Unknown fallback backend'):
+        wf.analyze(
+            _collection('car'),
+            InferenceSettings(**base, api_key='k', fallback_backend='nope'),
+        )
+
+
 def test_analyze_counts_only_assets_with_new_attributes(
     patched, raster, tmp_path, monkeypatch
 ):
@@ -949,8 +1010,21 @@ def test_inference_settings_imagery_validation(tmp_path):
         'prompt': 'p',
         'backend': 'gemma4',
     }
-    with pytest.raises(ValueError, match='imagery must be one of'):
+    with pytest.raises(ValueError, match='imagery must be one or several of'):
+        InferenceSettings(imagery='lidar', **common)
+    with pytest.raises(ValueError, match='imagery must be one or several of'):
+        InferenceSettings(imagery=['aerial', 'lidar'], **common)
+    with pytest.raises(ValueError, match='folder of drone photos'):
         InferenceSettings(imagery='drone', **common)
+    with pytest.raises(ValueError, match='basemap_provider must be one of'):
+        InferenceSettings(imagery='basemap', basemap_provider='esri', **common)
+    # One source stays a string; several are kept in the order they are shown:
+    one = InferenceSettings(imagery=['aerial'], **common)
+    assert one.imagery == 'aerial' and one.imagery_sources == ('aerial',)
+    many = InferenceSettings(
+        imagery=['google_streetview', 'drone', 'aerial'], drone_dir=tmp_path, **common
+    )
+    assert many.imagery_sources == ('aerial', 'drone', 'google_streetview')
     with pytest.raises(ValueError, match='Mapillary access token is required'):
         InferenceSettings(imagery='mapillary', **common)
     with pytest.raises(ValueError, match='Mapillary access token is required'):
@@ -1021,6 +1095,110 @@ def test_analyze_with_street_level_imagery(
     else:
         assert 'outline_shape' not in extractor.kwargs
     assert FakeAnalyzer.created[-1].kwargs['generation'].json_mode is True
+
+
+class FakeDroneExtractor:
+    created: list = []
+
+    def __init__(self, images, save_directory, **kwargs):
+        self.images = images
+        self.save_directory = Path(save_directory)
+        self.kwargs = kwargs
+        FakeDroneExtractor.created.append(self)
+
+    def __call__(self, collection):
+        return FakeCropExtractor('flight', self.save_directory)(collection)
+
+
+def test_analyze_with_several_imagery_sources(
+    patched_sources, raster, tmp_path, monkeypatch
+):
+    import rapidtools.gui.workflow as workflow_module
+    import rapidtools.processing as processing_module
+    from rapidtools.gui.workflow import InferenceSettings
+
+    FakeDroneExtractor.created.clear()
+    monkeypatch.setattr(processing_module, 'DroneImageExtractor', FakeDroneExtractor)
+    monkeypatch.setattr(
+        workflow_module, 'read_drone_folder', lambda folder: ['camera'] * 7
+    )
+    (tmp_path / 'flight').mkdir()
+    satellite = tmp_path / 'bing_already_there.tiff'
+    satellite.write_bytes(b'bing')
+    wf = AssetAnalysisWorkflow()
+    collection = _collection('b', 2)
+    result = wf.analyze(
+        collection,
+        InferenceSettings(
+            raster_path=raster,
+            output_dir=tmp_path / 'out',
+            prompt='Describe.',
+            backend='gemma4',
+            imagery=['basemap', 'drone', 'aerial'],
+            drone_dir=tmp_path / 'flight',
+            drone_max_views=3,
+            basemap_raster=satellite,
+            outline_color='yellow',
+        ),
+    )
+    assert result.n_analyzed == 2
+    image_dir = (tmp_path / 'out' / 'inference_imagery').resolve()
+    # Every asset carries the crops of the three sources, in the shown order:
+    for asset in collection:
+        folders = [Path(image.path).parent for image in asset.image_assets]
+        assert folders == [image_dir, image_dir / 'drone', image_dir / 'satellite']
+    [drone] = FakeDroneExtractor.created
+    assert drone.images == ['camera'] * 7
+    assert drone.kwargs['max_views'] == 3 and drone.kwargs['max_crop_px'] == 2048
+    assert drone.kwargs['outline_color'] == 'yellow'
+
+    with pytest.raises(FileNotFoundError, match='Drone photo folder not found'):
+        wf.analyze(
+            _collection('b', 1),
+            InferenceSettings(
+                raster_path=raster,
+                output_dir=tmp_path / 'out',
+                prompt='Describe.',
+                backend='gemma4',
+                imagery='drone',
+                drone_dir=tmp_path / 'missing',
+            ),
+        )
+
+
+def test_satellite_crops_download_the_tiles_over_the_assets(
+    patched_sources, raster, tmp_path
+):
+    from rapidtools.gui.workflow import InferenceSettings
+
+    def settings(**extra):
+        return InferenceSettings(
+            raster_path=None,
+            output_dir=tmp_path / 'out',
+            prompt='Describe.',
+            backend='gemma4',
+            imagery='basemap',
+            basemap_provider='google',
+            **extra,
+        )
+
+    near = PhysicalAssetCollection()
+    near.add(
+        PhysicalAsset(id='a', geometry=box(-118.1401, 34.1860, -118.1400, 34.1861))
+    )
+    wf = AssetAnalysisWorkflow()
+    wf.analyze(near, settings())
+    [download] = FakeGoogleOrtho.created
+    assert download.kwargs['zoom_level'] == 19
+    [stitched] = (tmp_path / 'out').glob('google_z19_*.tiff')
+    [image] = next(iter(near)).image_assets
+    assert Path(image.path).parent.name == 'satellite'
+
+    # Assets a degree apart cannot be covered by one download:
+    with pytest.raises(ValueError, match='too large an area'):
+        wf.analyze(_collection('b', 2), settings())
+    with pytest.raises(ValueError, match='need assets to cover'):
+        wf._basemap_for_assets(settings(), None)
 
 
 def test_analyze_aerial_passes_coverage_options(patched_sources, raster, tmp_path):

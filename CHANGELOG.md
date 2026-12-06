@@ -9,6 +9,42 @@ minor releases may change public APIs.
 
 ### Added
 
+- **Several kinds of imagery for one analysis in the GUI.** *Imagery for
+  analysis* is now a list to pick one or several from: RAPID aerial imagery
+  (the loaded orthomosaic), RAPID street-level imagery (Mapillary), RAPID
+  oblique imagery (drone photos), satellite imagery from Bing or Google, and
+  Google Street View. With several picked, the model is shown the images of
+  all of them for each asset. A kind is grayed out, with the reason, until
+  what it needs has been loaded, and the selection follows what you load.
+  Drone photos and satellite crops are new as imagery for analysis.
+  `InferenceSettings.imagery` and the `imagery` parameter of the
+  `analyze.vlm` job step take one source or a list; the step has the new
+  inputs `drone_images` and `basemap_raster` and the parameters
+  `drone_max_views`, `drone_max_crop_px`, `basemap_provider` and
+  `basemap_zoom`.
+- **Loading a folder of imagery in the GUI.** *Load my own imagery* takes a
+  folder as well as a file. The folder is searched with its sub-folders and
+  sorted: georeferenced TIFFs are orthomosaics (the largest is shown, the
+  others can be switched to), photos with a camera pose are drone photos,
+  and the rest is listed and left alone. For drone photos without an
+  orthomosaic the panel offers to download satellite imagery over the
+  flight. `rapidtools.gui.inventory.scan_imagery_folder` does the sorting.
+- **A second model for unsure answers.** `AssetAnalyzer` takes
+  `fallback_model`, a stronger model that is asked only about the assets the
+  first model is not sure of, with the same images and prompt; its answer
+  replaces the first. The new `FallbackRule` (`fallback_when`) says what
+  makes an answer unsure: no answer at all, a stated confidence below
+  `min_confidence` (a word such as `'high'` or a number), a field holding one
+  of the values in `answers`, a field missing or outside `expected`, or a
+  `check` function of your own, for instance one that compares the answer
+  with what the asset already says. The asset keeps the first answer under
+  `<prefix>_first_pass_<key>` with `fallback_reason` and
+  `first_pass_model_used`, and `fallback_unresolved` marks the ones that are
+  still unsure afterward. The fallback model can be another model of the
+  same provider, given by name, or a loaded model of any provider, so a
+  local model can have a hosted one behind it. The `analyze.vlm` job step
+  has the matching `fallback_*` parameters, and the GUI has a second model
+  and a confidence threshold under *Advanced options*.
 - **Saying which pixels of an orthomosaic are empty.** `OrthomosaicReader`,
   `SAM3OrthoFeatureExtractor` and `AerialImageryExtractor` take
   `empty_pixels`. The default `'auto'` trusts the raster's own mask as
@@ -55,6 +91,23 @@ minor releases may change public APIs.
 
 ### Changed
 
+- **Local models that work on a machine without a GPU.** With the default
+  `device='auto'`, SAM 3, Gemma 4, Llama Vision and the Hugging Face
+  vision-language models use the GPU when there is one and the CPU
+  otherwise. On the CPU they are now loaded in full precision and without
+  4-bit quantization, and the log says that no GPU was found. Before, a CPU
+  run kept the half precision meant for GPU memory, which a CPU computes
+  very slowly: SAM 3 needed 819 seconds for one 512-pixel crop and needs 30
+  now. `device='cpu'` gets the same settings.
+- **A map in the GUI that keeps up with zooming.** Zooming in or out now
+  shows imagery at once, drawn from the tiles already loaded, and sharpens
+  as the tiles of the new level arrive; before, the view went blank until
+  they did. The map no longer downloads the levels a scroll passes through,
+  drops requests for a view it has left, loads the middle of the view first
+  and has the server fetch the tiles of a view 16 at a time
+  (`POST /api/basemap_prefetch`). A zoom from level 14 to 17 that took 3.5
+  to 6 seconds to show sharp imagery, most of it on a blank map, takes about
+  one second and is never blank.
 - `DroneViewSelector`: `max_views` defaults to `None` (was 4), `min_gain`
   to 0.01 (was 0.03) and `seen_threshold` to 0.15 (was 0.25);
   `target_px_per_m` defaults to `None`, the finest resolution of the flight

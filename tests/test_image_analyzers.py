@@ -357,3 +357,261 @@ def test_local_analyzer_filter_raw_fallback_and_empty(monkeypatch, tmp_path, cap
     assert (
         ia.BaseLocalAssetAnalyzer(RawModel(), prompt=prompt_file).prompt == 'from file'
     )
+
+
+# ---------------------------------------------------------------- fallback
+class ScriptedModel:
+    """Answers each asset with the text scripted for its image name."""
+
+    def __init__(self, model_id: str, replies: dict[str, str | None]):
+        self.model_id = model_id
+        self.replies = replies
+        self.asked: list[str] = []
+
+    def run_inference(self, image_inputs, prompt, **kwargs):
+        name = Path(image_inputs[0]).stem
+        self.asked.append(name)
+        text = self.replies.get(name)
+        return ModelOutput(text=text) if text else None
+
+
+def _named_collection(tmp_path: Path, names) -> PhysicalAssetCollection:
+    col = PhysicalAssetCollection()
+    for name in names:
+        asset = PhysicalAsset(id=name, geometry=box(0, 0, 1, 1))
+        img = tmp_path / f'{name}.jpg'
+        img.write_bytes(b'\xff\xd8\xff\xd9')
+        asset.add_image_assets(ImageAsset(id=f'{name}_img', path=img))
+        col.add(asset)
+    return col
+
+
+NO_WAIT = ia.RateLimitPolicy(cooldown_seconds=0, max_asset_retries=0)
+
+
+def test_fallback_rule_reasons():
+    rule = ia.FallbackRule(
+        answers={'Class': ['No Data', 'Unclear']},
+        expected={'class': ['Burned', 'Intact', 'No Data', 'Unclear']},
+    )
+    assert rule.reason(None, {'class': 'Burned', 'confidence': 'High'}) is None
+    assert rule.reason(None, {'Class': 'burned ', 'Confidence': 'Very high.'}) is None
+    assert rule.reason(None, None) == 'no answer'
+    assert rule.reason(None, {}) == 'no answer'
+    assert (
+        rule.reason(None, {'class': 'Intact', 'confidence': 'Medium (glare)'})
+        == 'confidence is medium (glare), below high'
+    )
+    assert rule.reason(None, {'class': 'NO DATA'}) == 'class is no data'
+    assert rule.reason(None, {'confidence': 'high'}) == 'class is missing'
+    assert (
+        rule.reason(None, {'class': 'Tractor', 'confidence': 'low'})
+        == 'confidence is low, below high; class is tractor, not an expected answer'
+    )
+    # An answer that only came back as free text has no fields to trust:
+    assert rule.reason(None, {'analysis_raw': 'It looks fine.'}) == 'class is missing'
+    assert ia.FallbackRule(no_answer=False).reason(None, None) is None
+
+
+def test_fallback_rule_confidence_as_number_and_other_field():
+    rule = ia.FallbackRule(min_confidence=0.8, confidence_field='Certainty')
+    assert rule.reason(None, {'certainty': 0.9}) is None
+    assert rule.reason(None, {'certainty': '85%'}) is None
+    assert rule.reason(None, {'certainty': 85}) is None
+    assert rule.reason(None, {'certainty': 0.5}) == 'certainty is 0.5, below 0.8'
+    assert rule.reason(None, {'certainty': '40 %'}) == 'certainty is 40 %, below 0.8'
+    # A word against a number (and the reverse) cannot be compared, nor can
+    # an answer without the field: neither trips the rule.
+    assert rule.reason(None, {'certainty': 'low'}) is None
+    assert rule.reason(None, {'confidence': 0.1}) is None
+    assert ia.FallbackRule().reason(None, {'confidence': 0.1}) is None
+    assert (
+        ia.FallbackRule(min_confidence=None).reason(None, {'confidence': 'low'}) is None
+    )
+
+
+def test_fallback_rule_check_and_validation():
+    seen = []
+
+    def check(asset, answer):
+        seen.append((asset, answer))
+        return answer.get('class') == 'Intact' and 'the survey says burned'
+
+    rule = ia.FallbackRule(min_confidence=None, check=check)
+    assert rule.reason('asset', {'class': 'Intact'}) == 'the survey says burned'
+    assert rule.reason('asset', {'class': 'Burned'}) is None
+    assert rule.reason('asset', None) == 'no answer'
+    assert seen == [('asset', {'class': 'Intact'}), ('asset', {'class': 'Burned'})]
+    assert (
+        ia.FallbackRule(min_confidence=None, check=lambda a, r: True).reason(
+            None, {'class': 'x'}
+        )
+        == 'custom check'
+    )
+
+    with pytest.raises(ValueError, match='min_confidence'):
+        ia.FallbackRule(min_confidence='sure')
+    with pytest.raises(ValueError, match='min_confidence'):
+        ia.FallbackRule(min_confidence=True)
+    with pytest.raises(TypeError, match='list of values'):
+        ia.FallbackRule(answers={'class': 'No Data'})
+
+
+def test_analyzer_asks_fallback_model_only_about_unsure_answers(tmp_path, caplog):
+    names = ('sure', 'unsure', 'nodata', 'failed', 'lost', 'kept')
+    first = ScriptedModel(
+        'fast',
+        {
+            'sure': 'Class: Burned\nConfidence: High',
+            'unsure': 'Class: Intact\nConfidence: Medium\nNote: glare',
+            'nodata': 'Class: No Data\nConfidence: High',
+            'failed': None,
+            'lost': None,
+            'kept': 'Class: Intact\nConfidence: Low',
+        },
+    )
+    second = ScriptedModel(
+        'strong',
+        {
+            'unsure': 'Class: Burned\nConfidence: High',
+            'nodata': 'Class: No Data\nConfidence: High',
+            'failed': 'Class: Intact\nConfidence: High',
+            'lost': None,
+            'kept': None,
+        },
+    )
+    col = _named_collection(tmp_path, names)
+    col.get('unsure').attributes.update(
+        fallback_unresolved='stale', vlm_first_pass_class='stale', keep='me'
+    )
+    analyzer = ia.AssetAnalyzer(
+        first,
+        prompt='p',
+        rate_limit=NO_WAIT,
+        fallback_model=second,
+        fallback_when=ia.FallbackRule(answers={'class': ['No Data']}),
+    )
+    assert analyzer.fallback_model is second
+    with caplog.at_level('INFO'):
+        analyzer(col)
+
+    assert sorted(first.asked) == sorted(names)
+    assert sorted(second.asked) == ['failed', 'kept', 'lost', 'nodata', 'unsure']
+    attrs = {name: col.get(name).attributes for name in names}
+
+    # Sure: untouched by the fallback machinery.
+    assert attrs['sure']['vlm_class'] == 'Burned'
+    assert attrs['sure']['ai_model_used'] == 'fast'
+    assert not {'fallback_reason', 'first_pass_model_used'} & set(attrs['sure'])
+
+    # Unsure: the second answer replaces the first, which is kept apart.
+    assert attrs['unsure']['vlm_class'] == 'Burned'
+    assert attrs['unsure']['ai_model_used'] == 'strong'
+    assert attrs['unsure']['fallback_reason'] == 'confidence is medium, below high'
+    assert attrs['unsure']['first_pass_model_used'] == 'fast'
+    assert attrs['unsure']['vlm_first_pass_class'] == 'Intact'
+    assert attrs['unsure']['vlm_first_pass_note'] == 'glare'
+    assert 'vlm_note' not in attrs['unsure']
+    assert 'fallback_unresolved' not in attrs['unsure']
+    assert attrs['unsure']['keep'] == 'me'
+
+    # Still unsure after the second model: left for a person.
+    assert attrs['nodata']['ai_model_used'] == 'strong'
+    assert attrs['nodata']['fallback_reason'] == 'class is no data'
+    assert attrs['nodata']['fallback_unresolved'] == 'class is no data'
+
+    # No first answer, rescued by the second model.
+    assert attrs['failed']['vlm_class'] == 'Intact'
+    assert attrs['failed']['fallback_reason'] == 'no answer'
+    assert attrs['failed']['first_pass_model_used'] == 'fast'
+    assert not [k for k in attrs['failed'] if k.startswith('vlm_first_pass_')]
+
+    # Neither model answered.
+    assert 'vlm_class' not in attrs['lost']
+    assert 'ai_model_used' not in attrs['lost']
+    assert attrs['lost']['fallback_unresolved'] == 'the fallback model gave no answer'
+
+    # The second model failed: the first answer stands.
+    assert attrs['kept']['vlm_class'] == 'Intact'
+    assert attrs['kept']['vlm_confidence'] == 'Low'
+    assert attrs['kept']['ai_model_used'] == 'fast'
+    assert attrs['kept']['fallback_reason'] == 'confidence is low, below high'
+    assert attrs['kept']['fallback_unresolved'] == 'the fallback model gave no answer'
+    assert not [k for k in attrs['kept'] if k.startswith('vlm_first_pass_')]
+
+    assert '5 of 6 answers are unsure' in caplog.text
+    assert 'strong answered 3 of 5 unsure assets; 3 are still unsure' in caplog.text
+    assert '1 assets failed to process' in caplog.text
+
+
+def test_fallback_model_is_not_asked_when_every_answer_is_sure(tmp_path, caplog):
+    first = ScriptedModel('fast', {'a': 'Class: Burned\nConfidence: High'})
+    second = ScriptedModel('strong', {})
+    col = _named_collection(tmp_path, ['a'])
+    analyzer = ia.AssetAnalyzer(first, prompt='p', fallback_model=second)
+    assert analyzer.fallback_when == ia.FallbackRule()
+    with caplog.at_level('INFO'):
+        analyzer(col)
+    assert second.asked == []
+    assert 'no answer was unsure' in caplog.text
+    assert 'All assets processed successfully' in caplog.text
+
+
+def test_fallback_follows_later_changes_and_accepts_a_function(tmp_path):
+    first = ScriptedModel('fast', {'a': 'Class: Intact', 'b': 'Class: Burned'})
+
+    class Recorder(ScriptedModel):
+        def run_inference(self, image_inputs, prompt, **kwargs):
+            self.prompt = prompt
+            return super().run_inference(image_inputs, prompt, **kwargs)
+
+    second = Recorder('strong', {'a': 'Class: Burned'})
+    col = _named_collection(tmp_path, ['a', 'b'])
+    col.get('a').attributes['survey'] = 'burned'
+
+    def contradicts_survey(asset, answer):
+        return (
+            asset.attributes.get('survey') == 'burned' and answer['class'] != 'Burned'
+        )
+
+    analyzer = ia.AssetAnalyzer(
+        first, prompt='old', fallback_model=second, fallback_when=contradicts_survey
+    )
+    assert analyzer.fallback_when.min_confidence is None
+    analyzer.prompt = 'new'
+    analyzer(col)
+    assert second.asked == ['a'] and second.prompt == 'new'
+    assert col.get('a').attributes['fallback_reason'] == 'custom check'
+    assert col.get('a').attributes['vlm_class'] == 'Burned'
+
+
+def test_fallback_model_by_name_uses_the_same_provider(monkeypatch, tmp_path):
+    import rapidtools.models as models
+
+    loaded = []
+
+    def fake_load(provider, **kwargs):
+        loaded.append((provider, kwargs))
+        return FakeModel(**kwargs)
+
+    monkeypatch.setattr(models, 'load', fake_load)
+    analyzer = ia.AssetAnalyzer(
+        'gemini', prompt='p', api_key='k', model_id='small', fallback_model='large'
+    )
+    assert loaded == [
+        ('gemini', {'api_key': 'k', 'model_id': 'small'}),
+        ('gemini', {'api_key': 'k', 'model_id': 'large'}),
+    ]
+    assert analyzer.model_id == 'small'
+    assert analyzer.fallback.model_id == 'large'
+    assert analyzer.fallback.attribute_prefix == analyzer.attribute_prefix
+
+
+def test_fallback_argument_errors():
+    model = ScriptedModel('fast', {})
+    with pytest.raises(ValueError, match='needs fallback_model'):
+        ia.AssetAnalyzer(model, prompt='p', fallback_when=ia.FallbackRule())
+    with pytest.raises(TypeError, match='provider name'):
+        ia.AssetAnalyzer(model, prompt='p', fallback_model='large')
+    with pytest.raises(TypeError, match='FallbackRule or a function'):
+        ia.AssetAnalyzer(model, prompt='p', fallback_model=model, fallback_when='low')

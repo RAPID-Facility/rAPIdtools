@@ -70,6 +70,7 @@ _KIND_WORDS = {
     'integer': 'integer',
     'boolean': 'boolean',
     'string_list': 'list of strings',
+    'string_or_list': 'string or list of strings',
     'number_pair': 'list of two numbers',
     'number_or_string': 'number or string',
     'object': 'object',
@@ -90,6 +91,20 @@ def _param_schema(param: Param) -> dict[str, Any]:
             'items': {'type': 'string', 'minLength': 1},
             'minItems': 1,
         }
+    elif param.kind == 'string_or_list':
+        one: dict[str, Any] = {'type': 'string', 'minLength': 1}
+        if param.options() is not None:
+            one['enum'] = list(param.options() or ())
+        schema = {
+            'anyOf': [
+                one,
+                {'type': 'array', 'items': dict(one), 'minItems': 1},
+            ]
+        }
+        schema['description'] = param.doc
+        if not param.required:
+            schema['default'] = _jsonable(param.default)
+        return schema
     elif param.kind == 'number_pair':
         schema = {
             'type': 'array',

@@ -129,16 +129,18 @@ class LlamaVisionInference(BaseLocalInferenceModel):
         self.processor = AutoProcessor.from_pretrained(self.model_id)
 
         # 2. Configure model loading and VRAM management
+        # Half precision halves memory relative to float32 on a GPU; a CPU
+        # computes it many times slower, so a CPU run stays in float32.
+        dtype = torch.float32 if self._runs_on_cpu(self.model_id) else torch.float16
         model_kwargs: dict[str, Any] = {'device_map': self.device}
-        if load_in_4bit:
+        if self._quantize(load_in_4bit, self.model_id):
             from transformers import BitsAndBytesConfig
 
             model_kwargs['quantization_config'] = BitsAndBytesConfig(
-                load_in_4bit=True, bnb_4bit_compute_dtype=torch.float16
+                load_in_4bit=True, bnb_4bit_compute_dtype=dtype
             )
         else:
-            # Half precision halves memory relative to float32.
-            model_kwargs['dtype'] = torch.float16
+            model_kwargs['dtype'] = dtype
 
         # 3. Load through the multimodal auto class (Mllama or Llama4).
         self.model = _load_multimodal_model(self.model_id, **model_kwargs)

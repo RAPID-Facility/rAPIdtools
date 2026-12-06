@@ -81,6 +81,7 @@ import time
 import webbrowser
 from collections import OrderedDict
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -150,6 +151,11 @@ SAMPLE_PROMPT_DATASET = SAMPLE_PROMPTS['aerial_chs']['dataset']
 MAPILLARY_TOKEN_DATASET = 'mapillary_token'
 # Basemap tiles served to the map picker: cache size and allowed providers.
 TILE_CACHE_SIZE = 800
+# A tile takes a fraction of a second to arrive from Bing or Google and a
+# browser asks for only six at a time, so the tiles of a view are downloaded
+# side by side: this many at once, and at most this many per prefetch request.
+TILE_FETCH_WORKERS = 16
+MAX_TILE_PREFETCH = 256
 # Coverage lookups list Mapillary's zoom-14 tiles; cap how many one view may span.
 MAX_COVERAGE_TILES = 36
 MAX_COVERAGE_POINTS = 4000
@@ -309,9 +315,19 @@ def _fetch_basemap_tile(provider: str, z: int, x: int, y: int) -> bytes | None:
         url = GOOGLE_TILE_URL.format(subdomain=(x + y) % 4, layer='s', x=x, y=y, z=z)
     with _TILE_SESSION_LOCK:
         if _TILE_SESSION is None:
+            from requests.adapters import HTTPAdapter
+
             from rapidtools.config import get_configured_session
 
-            _TILE_SESSION = get_configured_session()
+            tile_session = get_configured_session()
+            # One kept-alive connection per download thread:
+            for prefix in ('https://', 'http://'):
+                retries = getattr(tile_session.get_adapter(prefix), 'max_retries', 0)
+                tile_session.mount(
+                    prefix,
+                    HTTPAdapter(max_retries=retries, pool_maxsize=TILE_FETCH_WORKERS),
+                )
+            _TILE_SESSION = tile_session
         session = _TILE_SESSION
     try:
         from rapidtools.config import REQUESTS_TIMEOUT_VAL
@@ -442,6 +458,14 @@ class AppState:
         self.data_root: Path | None = None
         self.token_required = False
         self.basemap_label = ''
+        # Where the active raster came from: ``'local'`` for a file of the
+        # user's (or a sample), else the provider of a downloaded basemap.
+        self.raster_origin = ''
+        # The basemap a detection ran on: its provider and file.
+        self.detection_basemap: tuple[str, Path] | None = None
+        # What the folder loaded in step 1 holds (see
+        # rapidtools.gui.inventory.scan_imagery_folder), or None.
+        self.inventory: dict[str, Any] | None = None
         # Where to tell the user when the running job ends (email or webhook),
         # the sender, the link put in messages and the last delivery outcome.
         self.notifier = Notifier()
@@ -454,6 +478,12 @@ class AppState:
         # Satellite tiles served to the map, most recent last.
         self.tile_cache: OrderedDict[tuple[str, int, int, int], bytes] = OrderedDict()
         self.tile_lock = threading.Lock()
+        # Tiles being downloaded right now, so a tile asked for twice is
+        # fetched once, and the threads that download them.
+        self.tile_pending: dict[tuple[str, int, int, int], Future[bytes | None]] = {}
+        self.tile_pool = ThreadPoolExecutor(
+            max_workers=TILE_FETCH_WORKERS, thread_name_prefix='basemap-tile'
+        )
         self.mapillary_clients: dict[str, Any] = {}
         # Decoded Mapillary coverage tiles (survey sequences), per filter.
         self.sequence_cache: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
@@ -560,6 +590,9 @@ class AppState:
             self.results.clear()
             self.status = 'Ready.'
             self.basemap_label = ''
+            self.raster_origin = ''
+            self.detection_basemap = None
+            self.inventory = None
             self.log.clear()
 
     def set_assistant(self, **fields: Any) -> None:
@@ -736,7 +769,10 @@ class AppState:
         Returns:
             dict[str, Any]:
                 ``output_dir``, ``raster`` and ``basemap`` preview metadata (or
-                ``None``), a ``collection`` summary, the ``job`` record, ``busy``,
+                ``None``), ``raster_origin`` (``'local'`` or the provider of a
+                downloaded basemap), ``detection_basemap`` (the provider a
+                detection ran on), ``inventory`` (what a loaded folder holds),
+                a ``collection`` summary, the ``job`` record, ``busy``,
                 ``status``, ``results``, ``log_seq`` and the static ``options``
                 the front end needs (sample datasets, model IDs, backends, data
                 root, shared flag).
@@ -765,6 +801,11 @@ class AppState:
                 else None,
                 'collection': collection,
                 'basemap_label': self.basemap_label,
+                'raster_origin': self.raster_origin,
+                'detection_basemap': (
+                    self.detection_basemap[0] if self.detection_basemap else None
+                ),
+                'inventory': self.inventory,
                 'job': job,
                 'assistant': assistant,
                 'notify': {
@@ -1014,22 +1055,83 @@ class Api:
     # ----------------------------------------------------------- imagery
     def load_local_raster(self, body: dict[str, Any]) -> dict[str, Any]:
         """
-        ``POST /api/imagery/local``: render a preview of a local raster.
+        ``POST /api/imagery/local``: load imagery from this computer.
+
+        A file is loaded as the orthomosaic. A folder is looked through for
+        every kind of imagery the interface can use (see
+        :func:`~rapidtools.gui.inventory.scan_imagery_folder`): its largest
+        orthomosaic becomes the active one and its drone photos become
+        available as imagery for analysis. ``GET /api/state`` then lists what
+        was found under ``inventory``.
 
         Args:
-            body (dict[str, Any]): Must contain ``path``.
+            body (dict[str, Any]): Must contain ``path``, a raster or a folder.
 
         Returns:
-            dict[str, Any]: ``{'ok': True}`` once the preview job is queued.
+            dict[str, Any]: ``{'ok': True}`` once the job is queued.
 
         Raises:
-            ApiError: If ``path`` is missing, outside ``data_root`` or not a file.
+            ApiError: If ``path`` is missing, outside ``data_root`` or does
+                not exist.
         """
         path = self._user_path(_require_path(body, 'path'))
+        if path.is_dir():
+            self.state.start_job('Load imagery', lambda: self._load_folder(path))
+            return {'ok': True}
         if not path.is_file():
-            raise ApiError(f'Raster not found: {path}', HTTPStatus.NOT_FOUND)
-        self._start_preview_job(path, label='Load imagery')
+            raise ApiError(f'Not found: {path}', HTTPStatus.NOT_FOUND)
+        # Switching between the orthomosaics of a loaded folder keeps the
+        # folder; any other file starts a new data set.
+        with self.state.lock:
+            inventory = self.state.inventory
+        known = {o['path'] for o in (inventory or {}).get('orthomosaics', [])}
+        keep = str(path.resolve()) in known
+        self.state.start_job(
+            'Load imagery', lambda: self._load_raster(path, keep_inventory=keep)
+        )
         return {'ok': True}
+
+    def _load_folder(self, folder: Path) -> None:
+        """Sort the imagery in ``folder`` and make it the working data set."""
+        from rapidtools.gui.inventory import scan_imagery_folder
+
+        state = self.state
+        state.set_status(f'Looking through {folder.name}...')
+        found = scan_imagery_folder(folder)
+        orthomosaics, drone = found['orthomosaics'], found['drone']
+        if not orthomosaics and drone is None:
+            raise ValueError(
+                f'No orthomosaic (GeoTIFF) or drone photos were found in {folder}.'
+            )
+        parts = []
+        if orthomosaics:
+            parts.append(
+                f'{len(orthomosaics)} orthomosaic{"s" if len(orthomosaics) > 1 else ""}'
+            )
+        if drone is not None:
+            kind = 'oblique' if drone['oblique'] else 'nadir'
+            parts.append(f'{drone["count"]:,} {kind} drone photos')
+        if found['other']:
+            parts.append(f'{found["other"]:,} other photos (not used)')
+        state.log.add_line(f'Found in {folder.name}: {", ".join(parts)}.')
+        if orthomosaics:
+            self._load_raster(Path(orthomosaics[0]['path']))
+        else:
+            # Drone photos alone: there is no image to show or detect in yet.
+            with state.lock:
+                state.previews.clear()
+                state.tilers.clear()
+                state.raster_path = None
+                state.raster_origin = ''
+                state.detection_basemap = None
+                state.collection = None
+                state.collection_path = None
+                state.collection_source = ''
+                state.collection_version += 1
+                state.results.clear()
+                state.basemap_label = ''
+        with state.lock:
+            state.inventory = found
 
     def download_sample_raster(self, body: dict[str, Any]) -> dict[str, Any]:
         """
@@ -1100,19 +1202,35 @@ class Api:
         """Preview the raster a download step wrote and make it the active one."""
         path = step.outputs.get('raster') or step.outputs.get('file')
         if step.status == 'done' and path is not None:
-            self._load_raster(path)
+            provider = getattr(step.settings, 'provider', None)
+            # A basemap is downloaded for the folder at hand (over a flight,
+            # say); a sample is a data set of its own.
+            self._load_raster(
+                path,
+                origin=str(provider or 'local'),
+                keep_inventory=provider is not None,
+            )
 
-    def _start_preview_job(self, path: Path, label: str) -> None:
-        """Queue a background job that renders and installs a raster preview."""
-        self.state.start_job(label, lambda: self._load_raster(path))
+    def _load_raster(
+        self, path: Path, origin: str = 'local', keep_inventory: bool = False
+    ) -> None:
+        """
+        Render ``path`` and make it the active raster (clears old results).
 
-    def _load_raster(self, path: Path) -> None:
-        """Render ``path`` and make it the active raster (clears old results)."""
+        ``origin`` is ``'local'`` for imagery of the user's and the provider
+        for a downloaded basemap. ``keep_inventory`` leaves the folder loaded
+        earlier in place, with its drone photos: a basemap downloaded over
+        the flight, or another orthomosaic of the folder, belongs with it.
+        """
         state = self.state
         state.set_status(f'Rendering preview of {path.name}...')
         preview = render_preview(path)
         with state.lock:
             state.raster_path = preview.path
+            state.raster_origin = origin
+            state.detection_basemap = None
+            if not keep_inventory:
+                state.inventory = None
             state.previews.pop('basemap', None)
             state.tilers.pop('basemap', None)
             state.set_preview('raster', preview)
@@ -1286,6 +1404,7 @@ class Api:
             state.set_preview('basemap', render_preview(result.detection_raster))
             with state.lock:
                 state.basemap_label = f'{label} basemap'
+                state.detection_basemap = (provider, Path(result.detection_raster))
             state.add_result(f'{label} basemap', result.detection_raster)
 
     def _publish_inference(self, step: StepResult) -> None:
@@ -1484,8 +1603,10 @@ class Api:
                 ``max_tokens``, ``json_mode``, ``overlay_outline`` and the
                 optional ``outline_shape``, ``outline_buffer``,
                 ``outline_width`` and ``outline_color`` (blank values fall
-                back to the extractor defaults); ``imagery`` (an
-                :data:`IMAGERY_SOURCES` key) with ``min_footprint_coverage``,
+                back to the extractor defaults); ``imagery`` (one
+                :data:`IMAGERY_SOURCES` key or a list of them), with
+                ``basemap_provider``, ``drone_max_views``,
+                ``drone_max_crop_px``, ``min_footprint_coverage``,
                 ``pad_edges``, ``street_search_radius_m``,
                 ``street_max_images``, ``street_crop_top``,
                 ``street_crop_bottom``, ``mapillary_token``,
@@ -1506,6 +1627,19 @@ class Api:
             raise ApiError(f'Unknown inference backend: {backend!r}')
         with self.state.lock:
             raster = self.state.raster_path
+            origin = self.state.raster_origin
+            detection_basemap = self.state.detection_basemap
+            inventory = self.state.inventory
+        chosen = body.get('imagery') or 'aerial'
+        if isinstance(chosen, str):
+            imagery: str | list[str] = chosen.strip().lower()
+        elif isinstance(chosen, list) and chosen:
+            imagery = [str(v).strip().lower() for v in chosen]
+            if len(imagery) == 1:
+                imagery = imagery[0]
+        else:
+            raise ApiError('imagery must be a source or a list of sources.')
+        sources = [imagery] if isinstance(imagery, str) else imagery
         secrets: dict[str, str] = {}
         try:
             params: dict[str, Any] = {
@@ -1522,12 +1656,14 @@ class Api:
                 ),
                 'json_mode': bool(body.get('json_mode', False)),
                 'load_in_4bit': bool(body.get('load_in_4bit', True)),
+                'fallback_model_id': str(body.get('fallback_model_id') or '').strip(),
+                'fallback_min_confidence': body.get('fallback_min_confidence') or None,
                 'overlay_asset_outline': bool(body.get('overlay_outline', True)),
                 'outline_shape': str(body.get('outline_shape') or 'geometry'),
                 'outline_buffer': body.get('outline_buffer') or 0,
                 'outline_width': body.get('outline_width') or 6,
                 'outline_color': str(body.get('outline_color') or 'red'),
-                'imagery': str(body.get('imagery') or 'aerial').strip().lower(),
+                'imagery': imagery,
                 'min_footprint_coverage': _optional_float(
                     body.get('min_footprint_coverage')
                 ),
@@ -1544,6 +1680,19 @@ class Api:
                 'mapillary_max_images': int(body.get('mapillary_max_images', 4)),
                 'object_image_size': str(body.get('object_image_size') or '2048'),
                 'object_crop_buffer': body.get('object_crop_buffer') or '25%',
+                'drone_max_views': (
+                    int(body['drone_max_views'])
+                    if body.get('drone_max_views') not in (None, '')
+                    else None
+                ),
+                'drone_max_crop_px': (
+                    int(body['drone_max_crop_px'])
+                    if body.get('drone_max_crop_px') not in (None, '')
+                    else None
+                ),
+                'basemap_provider': str(body.get('basemap_provider') or 'bing')
+                .strip()
+                .lower(),
             }
         except (TypeError, ValueError) as exc:
             raise ApiError(str(exc)) from exc
@@ -1558,6 +1707,16 @@ class Api:
         inputs: dict[str, Any] = {}
         if raster is not None:
             inputs['raster'] = str(raster)
+        if 'drone' in sources and inventory and inventory.get('drone'):
+            inputs['drone_images'] = inventory['drone']['folder']
+        if 'basemap' in sources:
+            # A basemap of the same provider that is already on disk (the
+            # loaded image, or the one detection ran on) is cropped as it is.
+            provider = params['basemap_provider']
+            if raster is not None and origin == provider:
+                inputs['basemap_raster'] = str(raster)
+            elif detection_basemap and detection_basemap[0] == provider:
+                inputs['basemap_raster'] = str(detection_basemap[1])
         step = {
             'id': 'analyze',
             'type': 'analyze.vlm',
@@ -1633,7 +1792,9 @@ class Api:
         ``GET /api/basemap_tile/<provider>/<z>/<x>/<y>.jpg``: a satellite tile.
 
         Tiles are fetched server-side (so the browser needs no cross-origin
-        access to Bing or Google) and kept in a bounded cache.
+        access to Bing or Google) and kept in a bounded cache. A tile that
+        ``POST /api/basemap_prefetch`` is already downloading is waited for
+        instead of being fetched twice.
 
         Args:
             provider (str): ``'bing'`` or ``'google'``.
@@ -1648,24 +1809,100 @@ class Api:
             ApiError: ``400`` for a bad address, ``404`` when the tile could
                 not be fetched.
         """
-        key = (provider, z, x, y)
+        try:
+            data = self._basemap_tile_future((provider, z, x, y)).result()
+        except ValueError as exc:
+            raise ApiError(str(exc)) from exc
+        if data is None:
+            raise ApiError('Tile unavailable.', HTTPStatus.NOT_FOUND)
+        return data
+
+    def _basemap_tile_future(
+        self, key: tuple[str, int, int, int]
+    ) -> Future[bytes | None]:
+        """
+        Return the download of a basemap tile, starting it if nobody has.
+
+        A cached tile comes back as a finished future. A tile that is already
+        being downloaded returns the same future to every caller, so the
+        browser's request for a tile joins the download a prefetch started.
+
+        Args:
+            key (tuple[str, int, int, int]): ``(provider, z, x, y)``.
+
+        Returns:
+            Future[bytes | None]: Resolves to the image data, or ``None`` when
+            the tile could not be fetched; raises ``ValueError`` from
+            ``result()`` for a bad address.
+        """
         state = self.state
         with state.tile_lock:
             data = state.tile_cache.get(key)
             if data is not None:
                 state.tile_cache.move_to_end(key)
-                return data
+                done: Future[bytes | None] = Future()
+                done.set_result(data)
+                return done
+            future = state.tile_pending.get(key)
+            if future is None:
+                future = state.tile_pool.submit(self._download_basemap_tile, key)
+                state.tile_pending[key] = future
+            return future
+
+    def _download_basemap_tile(self, key: tuple[str, int, int, int]) -> bytes | None:
+        """Fetch one tile on a download thread and put it in the cache."""
+        state = self.state
+        data = None
         try:
-            data = _fetch_basemap_tile(provider, z, x, y)
-        except ValueError as exc:
-            raise ApiError(str(exc)) from exc
-        if data is None:
-            raise ApiError('Tile unavailable.', HTTPStatus.NOT_FOUND)
-        with state.tile_lock:
-            state.tile_cache[key] = data
-            while len(state.tile_cache) > TILE_CACHE_SIZE:
-                state.tile_cache.popitem(last=False)
+            data = _fetch_basemap_tile(*key)
+        finally:
+            with state.tile_lock:
+                state.tile_pending.pop(key, None)
+                if data is not None:
+                    state.tile_cache[key] = data
+                    while len(state.tile_cache) > TILE_CACHE_SIZE:
+                        state.tile_cache.popitem(last=False)
         return data
+
+    def prefetch_basemap_tiles(self, body: dict[str, Any]) -> dict[str, Any]:
+        """
+        ``POST /api/basemap_prefetch``: start downloading the tiles of a view.
+
+        The map sends the tiles it is about to ask for, most wanted first.
+        They are downloaded side by side (:data:`TILE_FETCH_WORKERS` at a
+        time) while the browser, which opens only a few connections, collects
+        them through ``GET /api/basemap_tile``. Tiles that are cached, already
+        on their way or off the grid are skipped.
+
+        Args:
+            body (dict[str, Any]): ``provider``, ``z`` and ``tiles``, a list of
+                ``[x, y]`` pairs (at most :data:`MAX_TILE_PREFETCH` are used).
+
+        Returns:
+            dict[str, Any]: ``{'queued': n}``, the number of tiles accepted.
+
+        Raises:
+            ApiError: For an unknown provider or a malformed request.
+        """
+        provider = str(body.get('provider', ''))
+        if provider not in BASEMAP_PROVIDERS:
+            raise ApiError(f'Unknown basemap provider {provider!r}.')
+        tiles = body.get('tiles')
+        if not isinstance(tiles, list):
+            raise ApiError('Expected z and a list of [x, y] tiles.')
+        try:
+            z = int(body.get('z', -1))
+            pairs = [(int(t[0]), int(t[1])) for t in tiles[:MAX_TILE_PREFETCH]]
+        except (TypeError, ValueError, IndexError, KeyError) as exc:
+            raise ApiError('Expected z and a list of [x, y] tiles.') from exc
+        if not 0 <= z <= BASEMAP_PROVIDERS[provider]['max_zoom']:
+            raise ApiError('Zoom level is outside the grid.')
+        queued = 0
+        for x, y in pairs:
+            if 0 <= x < 2**z and 0 <= y < 2**z:
+                self._basemap_tile_future((provider, z, x, y))
+                queued += 1
+        return {'queued': queued}
 
     def street_coverage(self, query: dict[str, Any]) -> dict[str, Any]:
         """
@@ -3089,6 +3326,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             '/api/prompt/assist': api.prompt_assist,
             '/api/mapillary_token': api.mapillary_token,
             '/api/notify': api.set_notification,
+            '/api/basemap_prefetch': api.prefetch_basemap_tiles,
             '/api/street/routes/rebuild': api.rebuild_routes,
             '/api/models': api.list_models,
             '/api/cancel': cancel,
@@ -3172,14 +3410,19 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             extra_headers (dict[str, str] | None): Additional headers; they
                 override the default ``Cache-Control``.
         """
-        self.send_response(status)
-        self.send_header('Content-Type', content_type)
-        self.send_header('Content-Length', str(len(data)))
         headers = {'Cache-Control': 'no-store', **(extra_headers or {})}
-        for key, value in headers.items():
-            self.send_header(key, value)
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(data)))
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(data)
+        except ConnectionError:
+            # The browser gave up on the request, as the map does for tiles
+            # of a view it has left; there is nobody to answer.
+            self.close_connection = True
 
     def _send_file(self, path: Path, attachment: bool = False) -> None:
         """

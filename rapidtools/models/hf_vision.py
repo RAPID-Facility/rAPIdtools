@@ -255,10 +255,14 @@ class HFVisionInference(BaseLocalInferenceModel):
                 tokenizer.pad_token = tokenizer.eos_token
 
         logger.info(f'Loading model {self.model_id} (this may take a while)...')
+        # Checkpoints are stored in half precision, which suits a GPU; a CPU
+        # computes it many times slower, so a CPU run loads full precision.
+        on_cpu = self._runs_on_cpu(self.model_id)
         model_kwargs: dict[str, Any] = {
-            'dtype': 'auto',
+            'dtype': torch.float32 if on_cpu else 'auto',
             'trust_remote_code': trust_remote_code,
         }
+        load_in_4bit = self._quantize(load_in_4bit, self.model_id)
         if load_in_4bit:
             from transformers import BitsAndBytesConfig
 

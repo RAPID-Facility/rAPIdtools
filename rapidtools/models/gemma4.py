@@ -143,12 +143,15 @@ class Gemma4Inference(BaseLocalInferenceModel):
         self.processor = AutoProcessor.from_pretrained(self.model_id)
 
         logger.info(f'Loading model {self.model_id} (this may take a while)...')
+        # The checkpoint is stored in half precision, which suits a GPU; a
+        # CPU computes it many times slower, so a CPU run loads full precision.
+        dtype = torch.float32 if self._runs_on_cpu(self.model_id) else 'auto'
         if self.device == 'auto':
             self.model = _load_multimodal_model(
-                self.model_id, dtype='auto', device_map='auto'
+                self.model_id, dtype=dtype, device_map='auto'
             )
         else:
-            self.model = _load_multimodal_model(self.model_id, dtype='auto').to(
+            self.model = _load_multimodal_model(self.model_id, dtype=dtype).to(
                 self.device
             )
         self.model.eval()

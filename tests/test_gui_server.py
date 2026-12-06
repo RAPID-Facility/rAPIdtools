@@ -1417,6 +1417,100 @@ def test_detect_accepts_basemap_and_merge_options(gui, raster_path):
     assert srv.state.workflow.detect_calls[-1].basemap == 'recon'
 
 
+def _drone_photos(folder: Path, count: int = 4) -> None:
+    from PIL import Image
+
+    from rapidtools.data_sources.drone_images import DroneCamera, write_pose_metadata
+
+    folder.mkdir(parents=True)
+    for i in range(count):
+        camera = DroneCamera(
+            f'DJI_{i:04d}', -118.14 + 0.0002 * i, 34.186, 80.0, 90.0, -45.0, 64, 48,
+            60.0, relative_altitude_m=80.0,
+        )  # fmt: skip
+        write_pose_metadata(
+            Image.new('RGB', (64, 48)), folder / f'DJI_{i:04d}.JPG', camera
+        )
+
+
+def test_load_folder_with_several_kinds_of_imagery(gui, raster_path, tmp_path):
+    import shutil
+
+    client, srv = gui
+    root = tmp_path / 'deployment'
+    (root / 'ortho').mkdir(parents=True)
+    shutil.copy(raster_path, root / 'ortho' / 'site.tif')
+    _drone_photos(root / 'obliques')
+    client.json('POST', '/api/imagery/local', {'path': str(root)})
+    state = client.wait_idle()
+    assert state['job']['status'] == 'done', state['job']
+    assert state['raster']['name'] == 'site.tif' and state['raster_origin'] == 'local'
+    inventory = state['inventory']
+    assert [o['name'] for o in inventory['orthomosaics']] == ['site.tif']
+    assert inventory['drone']['count'] == 4 and inventory['drone']['oblique'] is True
+    assert set(state['options']['imagery_sources']) >= {'aerial', 'drone', 'basemap'}
+
+    # The three kinds of imagery together reach the analysis as one request:
+    client.json('POST', '/api/detect', {'assets': 'building', 'source': 'recon'})
+    client.wait_idle()
+    client.json(
+        'POST',
+        '/api/infer',
+        {
+            'backend': 'gemma4',
+            'prompt': 'p',
+            'imagery': ['aerial', 'drone', 'basemap'],
+            'basemap_provider': 'google',
+            'drone_max_views': '3',
+            'drone_max_crop_px': '',
+        },
+    )
+    assert client.wait_idle()['job']['status'] == 'done'
+    settings = srv.state.workflow.analyze_calls[-1]
+    assert settings.imagery_sources == ('aerial', 'drone', 'basemap')
+    assert settings.drone_dir == (root / 'obliques').resolve()
+    assert settings.drone_max_views == 3 and settings.drone_max_crop_px is None
+    assert settings.basemap_provider == 'google' and settings.basemap_raster is None
+
+    status, _, raw = client.request(
+        'POST', '/api/infer', {'backend': 'gemma4', 'prompt': 'p', 'imagery': 3}
+    )
+    assert status == 400 and b'imagery must be' in raw
+
+    # Loading the same orthomosaic again keeps the folder; another file drops it:
+    client.json(
+        'POST', '/api/imagery/local', {'path': str(root / 'ortho' / 'site.tif')}
+    )
+    assert client.wait_idle()['inventory'] is not None
+    client.json('POST', '/api/imagery/local', {'path': str(raster_path)})
+    assert client.wait_idle()['inventory'] is None
+
+
+def test_load_folder_of_drone_photos_only(gui, raster_path, tmp_path):
+    client, srv = gui
+    client.json('POST', '/api/imagery/local', {'path': str(raster_path)})
+    client.wait_idle()
+    _drone_photos(tmp_path / 'flight')
+    client.json('POST', '/api/imagery/local', {'path': str(tmp_path / 'flight')})
+    state = client.wait_idle()
+    # The earlier image does not belong to these photos:
+    assert state['raster'] is None and state['raster_origin'] == ''
+    assert state['inventory']['drone']['folder'] == str((tmp_path / 'flight').resolve())
+    log = client.json('GET', '/api/log?since=0')['entries']
+    assert any('4 oblique drone photos' in entry['text'] for entry in log)
+
+    # A folder without imagery is reported and changes nothing:
+    (tmp_path / 'empty').mkdir()
+    client.json('POST', '/api/imagery/local', {'path': str(tmp_path / 'empty')})
+    state = client.wait_idle()
+    assert state['job']['status'] == 'error'
+    assert 'No orthomosaic' in state['job']['message']
+    assert state['inventory']['drone']['count'] == 4
+    client.json(
+        'POST', '/api/imagery/local', {'path': str(tmp_path / 'nope')}, expect=404
+    )
+
+
 def test_infer_validates_street_imagery_options(gui, raster_path):
     client, srv = gui
     client.json('POST', '/api/imagery/local', {'path': str(raster_path)})
@@ -1562,6 +1656,105 @@ def test_basemap_tile_proxy_caches_and_validates(gui, monkeypatch):
     status, _, _ = client.request('GET', '/api/basemap_tile/google/1/1.jpg')
     assert status == 404
     assert len(srv.state.tile_cache) == 1
+
+
+def test_basemap_prefetch_downloads_tiles_side_by_side(gui, monkeypatch):
+    client, srv = gui
+    calls, release = [], threading.Event()
+
+    def slow_fetch(provider, z, x, y):
+        calls.append((x, y))
+        release.wait(5)
+        return b'\xff\xd8' + f'{x},{y}'.encode()
+
+    monkeypatch.setattr(server_module, '_fetch_basemap_tile', slow_fetch)
+    # Two tiles are off the grid and one is listed twice:
+    body = {
+        'provider': 'bing',
+        'z': 10,
+        'tiles': [[1, 1], [2, 1], [3, 1], [4, 1], [1, 1], [5000, 1], [1, -1]],
+    }
+    assert client.json('POST', '/api/basemap_prefetch', body) == {'queued': 5}
+    deadline = time.time() + 5
+    while len(calls) < 4 and time.time() < deadline:
+        time.sleep(0.01)
+    # All four are being downloaded at once, none has finished:
+    assert sorted(calls) == [(1, 1), (2, 1), (3, 1), (4, 1)]
+    assert len(srv.state.tile_pending) == 4 and not srv.state.tile_cache
+
+    # A request for one of them joins its download instead of starting another:
+    got = []
+    reader = threading.Thread(
+        target=lambda: got.append(
+            client.request('GET', '/api/basemap_tile/bing/10/2/1.jpg')
+        )
+    )
+    reader.start()
+    time.sleep(0.1)
+    assert len(calls) == 4 and not got
+    release.set()
+    reader.join(5)
+    assert got[0][0] == 200 and got[0][2] == b'\xff\xd82,1'
+    deadline = time.time() + 5
+    while srv.state.tile_pending and time.time() < deadline:
+        time.sleep(0.01)
+    assert len(calls) == 4 and len(srv.state.tile_cache) == 4
+    # Cached tiles are not downloaded again:
+    assert client.json('POST', '/api/basemap_prefetch', body) == {'queued': 5}
+    assert len(calls) == 4 and not srv.state.tile_pending
+
+    for bad in (
+        {'provider': 'esri', 'z': 10, 'tiles': [[1, 1]]},
+        {'provider': 'bing', 'z': 99, 'tiles': [[1, 1]]},
+        {'provider': 'bing', 'z': 10, 'tiles': 'all'},
+        {'provider': 'bing', 'z': 10, 'tiles': [[1]]},
+        {'provider': 'bing', 'tiles': [[1, 1]]},
+    ):
+        client.json('POST', '/api/basemap_prefetch', bad, expect=400)
+
+
+def test_basemap_tile_failure_is_not_cached(gui, monkeypatch):
+    client, srv = gui
+    answers = [None, b'\xff\xd8ok']
+    monkeypatch.setattr(
+        server_module, '_fetch_basemap_tile', lambda *key: answers.pop(0)
+    )
+    assert client.request('GET', '/api/basemap_tile/bing/10/5/6.jpg')[0] == 404
+    assert not srv.state.tile_pending and not srv.state.tile_cache
+    # The next request tries again:
+    assert client.request('GET', '/api/basemap_tile/bing/10/5/6.jpg')[0] == 200
+
+
+def test_dropped_tile_request_is_not_an_error(gui, monkeypatch, caplog):
+    # The map abandons requests for tiles of a view it has left. Answering a
+    # closed connection must not be logged as a server error.
+    import socket
+    import struct
+
+    client, srv = gui
+    started, release = threading.Event(), threading.Event()
+
+    def slow_fetch(provider, z, x, y):
+        started.set()
+        release.wait(5)
+        return b'\xff\xd8' + b'x' * 200_000
+
+    monkeypatch.setattr(server_module, '_fetch_basemap_tile', slow_fetch)
+    sock = socket.create_connection(('127.0.0.1', client.port), timeout=5)
+    sock.sendall(b'GET /api/basemap_tile/bing/10/5/6.jpg HTTP/1.1\r\nHost: x\r\n\r\n')
+    assert started.wait(5)
+    # Close with a reset, as a browser does when it cancels a request:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+    sock.close()
+    with caplog.at_level('ERROR'):
+        release.set()
+        deadline = time.time() + 5
+        while not srv.state.tile_cache and time.time() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.2)  # let the handler try to answer
+    assert not [r for r in caplog.records if r.levelname == 'ERROR']
+    # The tile was still kept, and the server goes on serving:
+    assert client.request('GET', '/api/basemap_tile/bing/10/5/6.jpg')[0] == 200
 
 
 def test_fetch_basemap_tile_builds_provider_urls(monkeypatch):

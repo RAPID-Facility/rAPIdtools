@@ -130,6 +130,7 @@ _LAZY_ATTRIBUTES: dict[str, str] = {
     # rapidtools.processing
     'AerialImageryExtractor': 'rapidtools.processing',
     'AssetAnalyzer': 'rapidtools.processing',
+    'FallbackRule': 'rapidtools.processing',
     'RateLimitPolicy': 'rapidtools.processing',
     'Stage': 'rapidtools.processing',
     'BingOrthomosaicExtractor': 'rapidtools.processing',
@@ -178,6 +179,7 @@ __all__ = [
     'DroneImageExtractor',
     'DroneViewSelector',
     'DuplicateResolver',
+    'FallbackRule',
     'FootprintRegularizer',
     'GeminiInference',
     'Gemma4Inference',
@@ -290,6 +292,7 @@ if TYPE_CHECKING:  # pragma: no cover - static analysis only
         DroneImageExtractor,
         DroneViewSelector,
         DuplicateResolver,
+        FallbackRule,
         FootprintRegularizer,
         GeminiAssetAnalyzer,
         Gemma4AssetAnalyzer,

@@ -74,6 +74,26 @@ from .base import BaseInferenceModel, ModelOutput
 logger = logging.getLogger(__name__)
 
 
+def gpu_available() -> bool:
+    """
+    Tell whether PyTorch can run a model on a GPU on this machine.
+
+    Returns:
+        bool: ``True`` with a CUDA GPU, or with Metal on an Apple computer.
+
+    Example:
+        >>> from rapidtools.models.local_base import gpu_available
+        >>> isinstance(gpu_available(), bool)
+        True
+    """
+    import torch
+
+    if torch.cuda.is_available():
+        return True
+    metal = getattr(getattr(torch, 'backends', None), 'mps', None)
+    return bool(metal is not None and metal.is_available())
+
+
 class BaseLocalInferenceModel(BaseInferenceModel):
     """
     Intermediate base class for local Hugging Face / PyTorch models.
@@ -104,9 +124,60 @@ class BaseLocalInferenceModel(BaseInferenceModel):
         self.device = device
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self._cpu_note_given = False
         # Gated Hugging Face repositories need a token; log in lazily here
         # instead of at import time.
         ensure_huggingface_login()
+
+    def _runs_on_cpu(self, model_id: str = '') -> bool:
+        """
+        Settle where the model runs, and say so when that is the CPU.
+
+        ``device='auto'`` means the GPU when the machine has one. Without
+        one the request becomes ``'cpu'`` here, so that the loaders can pick
+        settings that suit a CPU: full precision instead of the half
+        precision that saves GPU memory, which a CPU computes many times
+        slower.
+
+        Args:
+            model_id (str): Name of the model, for the log line.
+
+        Returns:
+            bool: ``True`` when the weights go to the CPU.
+        """
+        if self.device == 'auto' and not gpu_available():
+            self.device = 'cpu'
+            if not self._cpu_note_given:
+                self._cpu_note_given = True
+                logger.warning(
+                    f'No GPU was found, so {model_id or "the model"} runs on the '
+                    'CPU. That works, but is many times slower.'
+                )
+        return self.device == 'cpu'
+
+    def _quantize(self, load_in_4bit: bool, model_id: str = '') -> bool:
+        """
+        Decide whether the weights are loaded in 4-bit.
+
+        Quantization exists to fit a model into GPU memory. On a CPU it
+        saves no time (SAM 3 took as long per image and thirteen times
+        longer to load) and older bitsandbytes releases cannot do it at
+        all, so a CPU run loads the plain weights.
+
+        Args:
+            load_in_4bit (bool): What the caller asked for.
+            model_id (str): Name of the model, for the log line.
+
+        Returns:
+            bool: ``load_in_4bit``, or ``False`` on the CPU.
+        """
+        if load_in_4bit and self._runs_on_cpu(model_id):
+            logger.info(
+                f'{model_id or "The model"} is loaded without 4-bit '
+                'quantization, which only helps on a GPU.'
+            )
+            return False
+        return load_in_4bit
 
     def _load_image_as_pil(self, image_input: str | Path) -> Any | None:
         """

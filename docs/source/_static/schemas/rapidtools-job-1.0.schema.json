@@ -615,7 +615,7 @@
     },
     "step.analyze.vlm": {
       "title": "Analyze assets with a vision-language model",
-      "description": "Gathers imagery of every asset (aerial crops of a raster, Google Street View, Mapillary panoramas or Mapillary object crops) and asks a vision-language model the prompt about each one. The answers become attributes of the assets. Assets that already carry attributes keep them, so two models can be run one after the other on the same file.",
+      "description": "Gathers imagery of every asset (aerial crops of a raster, satellite crops, drone photos, Google Street View, Mapillary panoramas or Mapillary object crops, alone or together) and asks a vision-language model the prompt about each one. The answers become attributes of the assets. Assets that already carry attributes keep them, so two models can be run one after the other on the same file.",
       "type": "object",
       "required": [
         "type",
@@ -657,6 +657,30 @@
                 }
               ],
               "description": "The orthomosaic to crop. Required for the \"aerial\" imagery source only."
+            },
+            "drone_images": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "$ref": "#/$defs/stepRef"
+                }
+              ],
+              "description": "A folder of drone photos, searched with its sub-folders. Required for the \"drone\" imagery source only. Orthomosaics and photos without a camera pose in it are ignored."
+            },
+            "basemap_raster": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "$ref": "#/$defs/stepRef"
+                }
+              ],
+              "description": "A stitched satellite GeoTIFF for the \"basemap\" imagery source to crop. Without it the tiles over the assets are downloaded."
             }
           },
           "required": [
@@ -742,6 +766,66 @@
               "description": "Load a local model with 4-bit quantization (less GPU memory).",
               "default": true
             },
+            "fallback_model_id": {
+              "type": "string",
+              "description": "A second model for the answers the first one is not sure of: it is asked about those assets again and its answer replaces the first. Empty asks one model only, unless fallback_backend is set.",
+              "default": ""
+            },
+            "fallback_backend": {
+              "type": "string",
+              "enum": [
+                "",
+                "gemini",
+                "claude",
+                "openai",
+                "muse_spark",
+                "qwen",
+                "gemma4",
+                "llama",
+                "muse_glimmer",
+                "qwen_vl",
+                "hf"
+              ],
+              "description": "Provider of the fallback model. Empty means the same backend; with another backend and no fallback_model_id, that backend's default model is used.",
+              "default": ""
+            },
+            "fallback_api_key": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "$ref": "#/$defs/secretRef"
+                }
+              ],
+              "description": "API key of the fallback backend. Empty reuses api_key when the backend is the same.",
+              "default": ""
+            },
+            "fallback_min_confidence": {
+              "type": [
+                "number",
+                "string",
+                "null"
+              ],
+              "description": "An answer whose \"confidence\" field is below this goes to the fallback model: a word (\"low\", \"medium\", \"high\", \"very high\") for prompts that ask for one, or a number such as 0.8. null ignores the confidence.",
+              "default": "high"
+            },
+            "fallback_answers": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "description": "Answers that go to the fallback model whatever their confidence, as lists of values per answer field, e.g. {\"class\": [\"No Data\", \"Unclear\"]}.",
+              "default": null
+            },
+            "fallback_expected": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "description": "The only values an answer field may hold, as lists per field; an answer with another value, or without the field, goes to the fallback model.",
+              "default": null
+            },
             "overlay_asset_outline": {
               "type": "boolean",
               "description": "Draw the outline of the asset on each crop so the model knows which one is meant.",
@@ -791,14 +875,37 @@
               "default": true
             },
             "imagery": {
-              "type": "string",
-              "enum": [
-                "aerial",
-                "google_streetview",
-                "mapillary",
-                "mapillary_objects"
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "enum": [
+                    "aerial",
+                    "mapillary",
+                    "mapillary_objects",
+                    "drone",
+                    "basemap",
+                    "google_streetview"
+                  ]
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "enum": [
+                      "aerial",
+                      "mapillary",
+                      "mapillary_objects",
+                      "drone",
+                      "basemap",
+                      "google_streetview"
+                    ]
+                  },
+                  "minItems": 1
+                }
               ],
-              "description": "Where the imagery of each asset comes from.",
+              "description": "Where the imagery of each asset comes from: one source, or a list of sources whose images the model is shown together.",
               "default": "aerial"
             },
             "min_footprint_coverage": {
@@ -889,6 +996,40 @@
               ],
               "description": "Mapillary object crops: margin around the object, as a percentage (\"25%\"), pixels or a distance (\"1 m\").",
               "default": "25%"
+            },
+            "drone_max_views": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "description": "Drone photos: most photos per asset. null keeps as many as it takes to show what the flight captured of the asset.",
+              "default": null
+            },
+            "drone_max_crop_px": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 64,
+              "description": "Drone photos: crops whose longer side exceeds this many pixels are scaled down to it. null keeps the resolution of the photo.",
+              "default": 2048
+            },
+            "basemap_provider": {
+              "type": "string",
+              "enum": [
+                "bing",
+                "google"
+              ],
+              "description": "Satellite crops: the tile provider.",
+              "default": "bing"
+            },
+            "basemap_zoom": {
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 21,
+              "description": "Satellite crops: tile zoom level. A lower level is used when the assets span more tiles than one download allows.",
+              "default": 19
             }
           },
           "required": [

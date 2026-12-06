@@ -85,6 +85,7 @@ PARAM_KINDS: dict[str, Any] = {
     'integer': 'integer',
     'boolean': 'boolean',
     'string_list': 'array',
+    'string_or_list': ['string', 'array'],
     'number_pair': 'array',
     'number_or_string': ['number', 'string'],
     'object': 'object',
@@ -203,6 +204,20 @@ class Param:
             ):
                 raise ValueError(f'{name} must be a non-empty list of strings.')
             value = list(value)
+        elif self.kind == 'string_or_list':
+            many = isinstance(value, (list, tuple))
+            items = list(value) if many else [value]
+            if not items or not all(isinstance(v, str) and v.strip() for v in items):
+                raise ValueError(
+                    f'{name} must be a string or a non-empty list of strings.'
+                )
+            options = self.options()
+            for item in items:
+                if options is not None and item not in options:
+                    raise ValueError(
+                        f'{name} must be one or several of {options}, got {item!r}.'
+                    )
+            return items if many else value
         elif self.kind == 'number_pair':
             if (
                 not isinstance(value, (list, tuple))
@@ -684,6 +699,11 @@ def prepare_step(
 
 
 # ========================================================= built-in steps
+def _fallback_backends() -> tuple[str, ...]:
+    """The backends, and the empty string for "the same as the first model"."""
+    return ('', *_backends())
+
+
 def _backends() -> tuple[str, ...]:
     from rapidtools.gui.workflow import MODEL_BACKENDS
 
@@ -1162,6 +1182,8 @@ def _build_analyze(
 
     return InferenceSettings(
         raster_path=inputs['raster'],
+        drone_dir=inputs['drone_images'],
+        basemap_raster=inputs['basemap_raster'],
         output_dir=out,
         **step_type.settings_kwargs(params),
     )
@@ -1194,8 +1216,9 @@ register_step(
         name='analyze.vlm',
         title='Analyze assets with a vision-language model',
         doc=(
-            'Gathers imagery of every asset (aerial crops of a raster, Google '
-            'Street View, Mapillary panoramas or Mapillary object crops) and '
+            'Gathers imagery of every asset (aerial crops of a raster, '
+            'satellite crops, drone photos, Google Street View, Mapillary '
+            'panoramas or Mapillary object crops, alone or together) and '
             'asks a vision-language model the prompt about each one. The '
             'answers become attributes of the assets. Assets that already '
             'carry attributes keep them, so two models can be run one after '
@@ -1217,6 +1240,20 @@ register_step(
                 'raster',
                 'The orthomosaic to crop. Required for the "aerial" imagery '
                 'source only.',
+            ),
+            Input(
+                'drone_images',
+                'file',
+                'A folder of drone photos, searched with its sub-folders. '
+                'Required for the "drone" imagery source only. Orthomosaics '
+                'and photos without a camera pose in it are ignored.',
+            ),
+            Input(
+                'basemap_raster',
+                'raster',
+                'A stitched satellite GeoTIFF for the "basemap" imagery '
+                'source to crop. Without it the tiles over the assets are '
+                'downloaded.',
             ),
         ),
         params=(
@@ -1291,6 +1328,60 @@ register_step(
                 default=True,
             ),
             Param(
+                'fallback_model_id',
+                'string',
+                'A second model for the answers the first one is not sure of: '
+                'it is asked about those assets again and its answer replaces '
+                'the first. Empty asks one model only, unless fallback_backend '
+                'is set.',
+                default='',
+            ),
+            Param(
+                'fallback_backend',
+                'string',
+                'Provider of the fallback model. Empty means the same backend; '
+                "with another backend and no fallback_model_id, that backend's "
+                'default model is used.',
+                default='',
+                choices=_fallback_backends,
+            ),
+            Param(
+                'fallback_api_key',
+                'string',
+                'API key of the fallback backend. Empty reuses api_key when '
+                'the backend is the same.',
+                default='',
+                secret=True,
+            ),
+            Param(
+                'fallback_min_confidence',
+                'number_or_string',
+                'An answer whose "confidence" field is below this goes to the '
+                'fallback model: a word ("low", "medium", "high", "very high") '
+                'for prompts that ask for one, or a number such as 0.8. null '
+                'ignores the confidence.',
+                default='high',
+                nullable=True,
+            ),
+            Param(
+                'fallback_answers',
+                'object',
+                'Answers that go to the fallback model whatever their '
+                'confidence, as lists of values per answer field, e.g. '
+                '{"class": ["No Data", "Unclear"]}.',
+                default=None,
+                nullable=True,
+            ),
+            Param(
+                'fallback_expected',
+                'object',
+                'The only values an answer field may hold, as lists per field; '
+                'an answer with another value, or without the field, goes to '
+                'the fallback model.',
+                default=None,
+                nullable=True,
+            ),
+            Param(
                 'overlay_asset_outline',
                 'boolean',
                 'Draw the outline of the asset on each crop so the model knows '
@@ -1338,8 +1429,9 @@ register_step(
             ),
             Param(
                 'imagery',
-                'string',
-                'Where the imagery of each asset comes from.',
+                'string_or_list',
+                'Where the imagery of each asset comes from: one source, or a '
+                'list of sources whose images the model is shown together.',
                 default='aerial',
                 choices=_imagery_sources,
             ),
@@ -1431,6 +1523,41 @@ register_step(
                 'Mapillary object crops: margin around the object, as a '
                 'percentage ("25%"), pixels or a distance ("1 m").',
                 default='25%',
+            ),
+            Param(
+                'drone_max_views',
+                'integer',
+                'Drone photos: most photos per asset. null keeps as many as '
+                'it takes to show what the flight captured of the asset.',
+                default=None,
+                nullable=True,
+                minimum=1,
+            ),
+            Param(
+                'drone_max_crop_px',
+                'integer',
+                'Drone photos: crops whose longer side exceeds this many '
+                'pixels are scaled down to it. null keeps the resolution of '
+                'the photo.',
+                default=2048,
+                nullable=True,
+                minimum=64,
+            ),
+            Param(
+                'basemap_provider',
+                'string',
+                'Satellite crops: the tile provider.',
+                default='bing',
+                choices=('bing', 'google'),
+            ),
+            Param(
+                'basemap_zoom',
+                'integer',
+                'Satellite crops: tile zoom level. A lower level is used when '
+                'the assets span more tiles than one download allows.',
+                default=19,
+                minimum=10,
+                maximum=21,
             ),
         ),
         outputs=(

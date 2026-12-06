@@ -47,6 +47,10 @@ attributes (``<prefix>_<key>``) and returns the mutated collection. Hosted
 models run in a thread pool with a shared rate-limit cooldown; local models
 run sequentially or in batches to protect GPU memory.
 
+An analyzer can hold a second, stronger model for the answers the first one
+is not sure of (``fallback_model``). :class:`FallbackRule` says what makes an
+answer unsure.
+
 The provider-specific classes (``GeminiAssetAnalyzer``, ``Gemma4AssetAnalyzer``,
 ...) remain as thin, deprecated wrappers that build the model for you.
 
@@ -71,7 +75,7 @@ import re
 import threading
 import time
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -220,6 +224,228 @@ class RateLimitPolicy:
         return self.cooldown_seconds * consecutive_errors
 
 
+#: Attributes an analyzer with a fallback model adds to the assets it asked
+#: the fallback model about (next to ``<prefix>_first_pass_<key>``).
+_FALLBACK_ATTRIBUTES = frozenset(
+    {'fallback_reason', 'fallback_unresolved', 'first_pass_model_used'}
+)
+
+#: Confidence words a model may answer with, ranked from least to most sure.
+CONFIDENCE_LEVELS: dict[str, int] = {
+    'none': 0,
+    'very low': 0,
+    'low': 1,
+    'medium': 2,
+    'moderate': 2,
+    'high': 3,
+    'very high': 4,
+    'certain': 4,
+}
+
+_CONFIDENCE_WORD = re.compile(
+    '|'.join(sorted(map(re.escape, CONFIDENCE_LEVELS), key=len, reverse=True))
+)
+
+
+def _answer_key(key: Any) -> str:
+    """An answer key as the analyzer writes it: lower case, underscores."""
+    return str(key).strip().lower().replace(' ', '_')
+
+
+def _answer_value(value: Any) -> str:
+    """An answer value for comparison: text, trimmed, lower case."""
+    return str(value).strip().strip('.').strip().lower()
+
+
+def _confidence_level(value: Any) -> int | None:
+    """The rank of a confidence word (``'High.'`` -> 3), ``None`` if it has none."""
+    match = _CONFIDENCE_WORD.match(_answer_value(value))
+    return CONFIDENCE_LEVELS[match.group(0)] if match else None
+
+
+def _confidence_number(value: Any) -> float | None:
+    """A confidence given as a number (``'85%'`` -> 0.85), ``None`` if it is not one."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    percent = text.endswith('%')
+    try:
+        number = float(text.rstrip('%').strip())
+    except ValueError:
+        return None
+    return number / 100.0 if percent else number
+
+
+@dataclass(frozen=True)
+class FallbackRule:
+    """
+    What makes an answer unsure, so the fallback model is asked as well.
+
+    :class:`AssetAnalyzer` checks every answer of its first model against
+    this rule and sends the assets that trip it to ``fallback_model``. Any
+    one of the conditions is enough:
+
+    - the first model gave no answer at all (``no_answer``);
+    - the answer states a confidence below ``min_confidence``;
+    - a field of the answer holds one of the values listed in ``answers``;
+    - a field named in ``expected`` is missing or holds another value;
+    - ``check`` says so, which is the place for anything else, such as an
+      answer that contradicts what the asset already says.
+
+    Fields are named as the model answers them, without the analyzer's
+    attribute prefix and in any case (``'Class'``, ``'class'`` and
+    ``'CLASS'`` are the same field). Values are compared as text, ignoring
+    case and surrounding spaces.
+
+    Attributes:
+        no_answer (bool):
+            Ask the fallback model when the first model returned nothing:
+            the request failed after its retries, the provider refused the
+            images, or the reply was empty. Defaults to ``True``.
+        min_confidence (str | float | None):
+            The lowest confidence the first model may state without being
+            second-guessed. A word (``'low'``, ``'medium'``, ``'high'``,
+            ``'very high'``) is compared with confidence words, and a
+            number with numeric confidences (``0.8`` also matches an
+            answer of ``'80%'``). Answers that state no confidence, or
+            state it the other way (a number against a word), do not trip
+            this condition. ``None`` switches it off. Defaults to
+            ``'high'``.
+        confidence_field (str):
+            The field that holds the confidence. Defaults to
+            ``'confidence'``.
+        answers (Mapping[str, Sequence[Any]] | None):
+            Values that are unsure by themselves, per field, e.g.
+            ``{'class': ['No Data', 'Unclear']}``.
+        expected (Mapping[str, Sequence[Any]] | None):
+            The only values a field may hold, per field. A missing field
+            or any other value trips the rule, which catches replies that
+            did not follow the requested format.
+        check (Callable[[PhysicalAsset, dict], str | bool | None] | None):
+            A function called with the asset and the parsed answer. A
+            true result trips the rule; a string is recorded as the
+            reason. It is not called when there is no answer.
+
+    Example:
+        >>> rule = FallbackRule(answers={'class': ['No Data']})
+        >>> rule.reason(None, {'Class': 'Burned Vehicle', 'Confidence': 'High'})
+        >>> rule.reason(None, {'Class': 'Burned Vehicle', 'Confidence': 'Medium'})
+        'confidence is medium, below high'
+        >>> rule.reason(None, {'class': 'no data', 'confidence': 'high'})
+        'class is no data'
+        >>> rule.reason(None, None)
+        'no answer'
+
+        Ask again when the model contradicts an earlier survey:
+
+        >>> def contradicts_survey(asset, answer):
+        ...     if asset.attributes.get('survey') == 'burned':
+        ...         if 'burned' not in str(answer.get('class', '')).lower():
+        ...             return 'the survey says burned'
+        >>> rule = FallbackRule(check=contradicts_survey)
+    """
+
+    no_answer: bool = True
+    min_confidence: str | float | None = 'high'
+    confidence_field: str = 'confidence'
+    answers: Mapping[str, Sequence[Any]] | None = None
+    expected: Mapping[str, Sequence[Any]] | None = None
+    check: Callable[[PhysicalAsset, dict[str, Any]], str | bool | None] | None = None
+
+    def __post_init__(self) -> None:
+        """Reject a confidence threshold that could never be compared."""
+        threshold = self.min_confidence
+        if isinstance(threshold, bool) or (
+            isinstance(threshold, str) and _confidence_level(threshold) is None
+        ):
+            raise ValueError(
+                f'min_confidence must be a number, None or one of '
+                f'{", ".join(repr(w) for w in CONFIDENCE_LEVELS)}; got {threshold!r}.'
+            )
+        for name in ('answers', 'expected'):
+            table = getattr(self, name)
+            if table is None:
+                continue
+            for values in table.values():
+                if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+                    raise TypeError(
+                        f'{name} maps each field to a list of values, e.g. '
+                        f"{{'class': ['No Data']}}; got {values!r}."
+                    )
+
+    def _confidence_reason(self, answer: Mapping[str, Any]) -> str | None:
+        """Why the stated confidence is too low, or ``None``."""
+        threshold = self.min_confidence
+        field = _answer_key(self.confidence_field)
+        if threshold is None or field not in answer:
+            return None
+        stated = answer[field]
+        if isinstance(threshold, str):
+            level, floor = _confidence_level(stated), _confidence_level(threshold)
+            too_low = level is not None and floor is not None and level < floor
+        else:
+            number = _confidence_number(stated)
+            # A model asked for 0-1 sometimes answers 0-100, and the reverse:
+            if number is not None and number > 1.0 >= threshold:
+                number /= 100.0
+            too_low = number is not None and number < threshold
+        if not too_low:
+            return None
+        return f'{field} is {_answer_value(stated)}, below {threshold}'
+
+    def reason(
+        self, asset: PhysicalAsset, answer: Mapping[str, Any] | None
+    ) -> str | None:
+        """
+        Say why an answer is unsure.
+
+        Args:
+            asset: The asset the answer is about. Only ``check`` looks at
+                it, so a rule without one can be tried out with ``None``.
+            answer: The parsed answer of the model, ``None`` or empty when
+                it gave none.
+
+        Returns:
+            str | None: The reasons, joined by ``'; '``, or ``None`` when
+            the answer stands.
+        """
+        if not answer:
+            return 'no answer' if self.no_answer else None
+        fields = {_answer_key(key): value for key, value in answer.items()}
+        reasons: list[str] = []
+
+        confidence = self._confidence_reason(fields)
+        if confidence:
+            reasons.append(confidence)
+
+        for field, unsure_values in (self.answers or {}).items():
+            key = _answer_key(field)
+            if key in fields and _answer_value(fields[key]) in {
+                _answer_value(v) for v in unsure_values
+            }:
+                reasons.append(f'{key} is {_answer_value(fields[key])}')
+
+        for field, allowed in (self.expected or {}).items():
+            key = _answer_key(field)
+            if key not in fields:
+                reasons.append(f'{key} is missing')
+            elif _answer_value(fields[key]) not in {_answer_value(v) for v in allowed}:
+                reasons.append(
+                    f'{key} is {_answer_value(fields[key])}, not an expected answer'
+                )
+
+        if self.check is not None:
+            verdict = self.check(asset, dict(answer))
+            if isinstance(verdict, str) and verdict.strip():
+                reasons.append(verdict.strip())
+            elif verdict and not isinstance(verdict, str):
+                reasons.append('custom check')
+
+        return '; '.join(reasons) or None
+
+
 class AssetAnalyzer:
     """
     Describe every asset in a collection with a vision-language model.
@@ -258,6 +484,17 @@ class AssetAnalyzer:
         mode (str | None):
             Force ``'api'`` (threaded) or ``'local'`` (sequential/batched)
             execution; inferred from the model when ``None``.
+        fallback_model (BaseInferenceModel | str | None):
+            A second model that is asked about the assets the first one is
+            not sure of: a loaded model wrapper of any provider, or, when
+            ``model`` is a provider name, the name of another model of that
+            provider (built with the same ``model_options``). It gets the
+            same images and prompt. ``None`` (default) asks one model only.
+        fallback_when (FallbackRule | Callable | None):
+            What makes an answer unsure. ``None`` uses
+            :class:`FallbackRule` as it comes: no answer, or a stated
+            confidence below ``'high'``. A function ``(asset, answer)`` is
+            short for ``FallbackRule(min_confidence=None, check=function)``.
         **model_options:
             With a provider name as ``model``, the arguments of
             :func:`rapidtools.models.load` for it (``api_key``, ``model_id``,
@@ -276,6 +513,31 @@ class AssetAnalyzer:
         >>> collection = analyzer(collection)
         >>> collection.get('bldg_01').attributes['qwen_vl_damage_level']
         'moderate'
+
+        A fast model first, a stronger one for what it is not sure of:
+
+        >>> analyzer = AssetAnalyzer(
+        ...     'gemini',
+        ...     model_id='gemini-3.8-flash',
+        ...     prompt='Answer with Class and Confidence (High, Medium or Low).',
+        ...     fallback_model='gemini-4-carbon',
+        ...     fallback_when=FallbackRule(answers={'class': ['No Data']}),
+        ... )
+        >>> collection = analyzer(collection)
+        >>> asset = collection.get('vehicle_07')
+        >>> asset.attributes['ai_model_used'], asset.attributes['fallback_reason']
+        ('gemini-4-carbon', 'confidence is medium, below high')
+        >>> asset.attributes['gemini_first_pass_class']
+        'Intact Vehicle'
+
+    The answer of the fallback model replaces the first one under the same
+    attribute names, and ``ai_model_used`` names the model that gave it.
+    An asset that went to the fallback model also carries
+    ``fallback_reason`` (why), ``first_pass_model_used`` and the first
+    answer under ``<prefix>_first_pass_<key>``. ``fallback_unresolved``
+    is set when the fallback model's answer trips the rule as well, or
+    when it gave none (the first answer is then kept): those are the
+    assets left for a person to look at.
     """
 
     stage = Stage.ANALYZE
@@ -297,13 +559,35 @@ class AssetAnalyzer:
         rate_limit: RateLimitPolicy | None = None,
         generation: GenerationConfig | None = None,
         mode: str | None = None,
+        fallback_model: BaseInferenceModel | str | None = None,
+        fallback_when: FallbackRule
+        | Callable[[PhysicalAsset, dict[str, Any]], str | bool | None]
+        | None = None,
         **model_options: Any,
     ) -> None:
         """Wrap ``model`` for use as the analysis step of a pipeline."""
+        if fallback_model is None and fallback_when is not None:
+            raise ValueError(
+                'fallback_when says when to ask a second model, so it needs '
+                'fallback_model as well.'
+            )
         if isinstance(model, str):
             from rapidtools.models import load
 
-            model = load(model, **model_options)
+            provider = model
+            model = load(provider, **model_options)
+            if isinstance(fallback_model, str):
+                fallback_model = load(
+                    provider, **{**model_options, 'model_id': fallback_model}
+                )
+        elif isinstance(fallback_model, str):
+            raise TypeError(
+                f'fallback_model={fallback_model!r} names a model of the same '
+                'provider, which only works when the first model is given by '
+                "provider name, as in AssetAnalyzer('gemini', model_id=..., "
+                'fallback_model=...). With a loaded model, pass a loaded '
+                'fallback model as well: rapidtools.models.load(...).'
+            )
         elif model_options:
             raise TypeError(
                 'Model options ('
@@ -340,6 +624,8 @@ class AssetAnalyzer:
             info.label if info is not None else 'VLM'
         )
 
+        # As given, for the fallback model, which may be of the other kind:
+        max_workers_given, rate_limit_given = max_workers, rate_limit
         if max_workers is None:
             max_workers = 5 if self.mode == 'api' else 1
         self.max_workers = max(1, max_workers)
@@ -357,6 +643,39 @@ class AssetAnalyzer:
 
         self.model_id = getattr(model, 'model_id', None)
 
+        # The parsed answer of every asset of the current run, by asset id:
+        # what the fallback rule looks at.
+        self._answers: dict[str, dict[str, Any]] = {}
+        self.fallback_when: FallbackRule | None = None
+        self.fallback: AssetAnalyzer | None = None
+        if fallback_model is not None:
+            if fallback_when is None:
+                fallback_when = FallbackRule()
+            elif not isinstance(fallback_when, FallbackRule):
+                if not callable(fallback_when):
+                    raise TypeError(
+                        'fallback_when must be a FallbackRule or a function '
+                        f'(asset, answer); got {type(fallback_when).__name__}.'
+                    )
+                fallback_when = FallbackRule(min_confidence=None, check=fallback_when)
+            self.fallback_when = fallback_when
+            # The second model runs through an analyzer of its own, so it
+            # gets the threading, batching and back-off its kind needs. It
+            # writes under this analyzer's prefix: one set of attributes
+            # whichever model answered.
+            self.fallback = AssetAnalyzer(
+                fallback_model,
+                prompt=self.prompt,
+                attribute_prefix=self.attribute_prefix,
+                max_workers=max_workers_given,
+                batch_size=batch_size,
+                max_images_per_asset=max_images_per_asset,
+                image_filter=image_filter,
+                cancel_event=cancel_event,
+                rate_limit=rate_limit_given,
+                generation=generation,
+            )
+
     # ------------------------------------------------------------ properties
     @property
     def attribute_prefix(self) -> str:
@@ -364,6 +683,11 @@ class AssetAnalyzer:
         # ``__init__`` always stores a non-empty prefix; the class attribute
         # is Optional only so subclasses may leave it unset.
         return self.ATTRIBUTE_PREFIX or 'vlm'
+
+    @property
+    def fallback_model(self) -> BaseInferenceModel | None:
+        """The model asked about unsure answers, ``None`` without one."""
+        return self.fallback.model if self.fallback is not None else None
 
     @property
     def cooldown_duration(self) -> float:
@@ -399,13 +723,13 @@ class AssetAnalyzer:
             return False
         structured_data = self._parse_structured_results(result.text)
         prefix = self.ATTRIBUTE_PREFIX
-        if structured_data:
-            for key, val in structured_data.items():
-                asset.attributes[f'{prefix}_{key}'] = val
-        else:
-            asset.attributes[f'{prefix}_analysis_raw'] = result.text
+        if not structured_data:
+            structured_data = {'analysis_raw': result.text}
+        for key, val in structured_data.items():
+            asset.attributes[f'{prefix}_{key}'] = val
         asset.attributes['ai_model_used'] = getattr(self.model, 'model_id', None)
         asset.attributes['images_analyzed_count'] = len(img_paths)
+        self._answers[asset.id] = dict(structured_data)
         return True
 
     # ------------------------------------------------------------- API mode
@@ -594,6 +918,112 @@ class AssetAnalyzer:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    # -------------------------------------------------------------- fallback
+    def _run(self, assets: list[PhysicalAsset]) -> int:
+        """Analyze ``assets`` with this analyzer's model; return the failures."""
+        self._answers = {}
+        if self.mode == 'api':
+            return self._run_api(assets)
+        return self._run_local(assets)
+
+    def _clear_fallback_attributes(self, asset: PhysicalAsset) -> None:
+        """Drop what an earlier run with a fallback model left on an asset."""
+        first_pass = f'{self.attribute_prefix}_first_pass_'
+        for key in list(asset.attributes):
+            if key in _FALLBACK_ATTRIBUTES or key.startswith(first_pass):
+                del asset.attributes[key]
+
+    def _run_fallback(self, assets: list[PhysicalAsset]) -> int:
+        """
+        Ask the fallback model about the assets whose answer is unsure.
+
+        Args:
+            assets: The assets the first model was asked about.
+
+        Returns:
+            int: How many of ``assets`` have no answer from either model.
+        """
+        fallback, rule = self.fallback, self.fallback_when
+        assert fallback is not None and rule is not None
+        prefix = self.attribute_prefix
+        with_images = [asset for asset in assets if self._image_paths(asset)]
+        unsure: dict[str, str] = {}
+        for asset in with_images:
+            reason = rule.reason(asset, self._answers.get(asset.id))
+            if reason:
+                unsure[asset.id] = reason
+        unanswered = sum(1 for a in with_images if a.id not in self._answers)
+        if not unsure:
+            logger.info(
+                f'{self.PROVIDER_NAME}: no answer was unsure, so the fallback '
+                f'model ({fallback.model_id}) was not asked.'
+            )
+            return unanswered + len(assets) - len(with_images)
+
+        tally: dict[str, int] = {}
+        for reason in unsure.values():
+            for part in reason.split('; '):
+                tally[part] = tally.get(part, 0) + 1
+        most = sorted(tally.items(), key=lambda item: -item[1])[:5]
+        logger.info(
+            f'{self.PROVIDER_NAME}: {len(unsure)} of {len(with_images)} answers '
+            f'are unsure ({", ".join(f"{n} x {why}" for why, n in most)}'
+            f'{", ..." if len(tally) > len(most) else ""}); asking '
+            f'{fallback.model_id}.'
+        )
+
+        # Take the first answers off the assets, so that a field the second
+        # model leaves out is not mistaken for part of its answer:
+        again = [asset for asset in with_images if asset.id in unsure]
+        first_model = {a.id: a.attributes.get('ai_model_used') for a in again}
+        for asset in again:
+            for key in self._answers.get(asset.id, {}):
+                asset.attributes.pop(f'{prefix}_{key}', None)
+
+        # Options may have been changed on this analyzer since it was built:
+        fallback.prompt = self.prompt
+        fallback.image_filter = self.image_filter
+        fallback.cancel_event = self.cancel_event
+        fallback.generation = self.generation
+        fallback.max_images_per_asset = self.max_images_per_asset
+        fallback._run(again)
+
+        answered = unresolved = 0
+        for asset in again:
+            first = self._answers.get(asset.id, {})
+            second = fallback._answers.get(asset.id)
+            asset.attributes['fallback_reason'] = unsure[asset.id]
+            if second is None:
+                # Nothing better came back: the first answer stands.
+                for key, value in first.items():
+                    asset.attributes[f'{prefix}_{key}'] = value
+                if first:
+                    asset.attributes['ai_model_used'] = first_model[asset.id]
+                asset.attributes['fallback_unresolved'] = (
+                    'the fallback model gave no answer'
+                )
+                unresolved += 1
+                continue
+            answered += 1
+            asset.attributes['first_pass_model_used'] = self.model_id
+            for key, value in first.items():
+                asset.attributes[f'{prefix}_first_pass_{key}'] = value
+            still = rule.reason(asset, second)
+            if still:
+                asset.attributes['fallback_unresolved'] = still
+                unresolved += 1
+        logger.info(
+            f'{fallback.PROVIDER_NAME}: {fallback.model_id} answered {answered} of '
+            f'{len(again)} unsure assets; {unresolved} are still unsure '
+            "(see the 'fallback_unresolved' attribute)."
+        )
+        without_answer = sum(
+            1
+            for asset in with_images
+            if asset.id not in self._answers and asset.id not in fallback._answers
+        )
+        return without_answer + len(assets) - len(with_images)
+
     # -------------------------------------------------------------- __call__
     def __call__(
         self, asset_collection: PhysicalAssetCollection
@@ -621,12 +1051,17 @@ class AssetAnalyzer:
                 'prompt file) when creating it, or set analyzer.prompt.'
             )
 
-        if self.mode == 'api':
-            failed = self._run_api(assets_with_images)
-        else:
-            failed = self._run_local(assets_with_images)
+        if self.fallback is not None:
+            for asset in assets_with_images:
+                self._clear_fallback_attributes(asset)
+
+        failed = self._run(assets_with_images)
 
         raise_if_canceled(self.cancel_event, f'{self.PROVIDER_NAME} analysis')
+
+        if self.fallback is not None:
+            failed = self._run_fallback(assets_with_images)
+            raise_if_canceled(self.cancel_event, f'{self.PROVIDER_NAME} analysis')
 
         if failed > 0:
             logger.error(f'{self.PROVIDER_NAME}: {failed} assets failed to process.')

@@ -70,12 +70,13 @@ import math
 import re
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
 from rapidtools.core import OperationCanceled, PhysicalAssetCollection
+from rapidtools.gui.inventory import read_drone_folder
 from rapidtools.gui.prompt_builder import ASSIST_ACTIONS, PromptAssistant
 
 logger = logging.getLogger(__name__)
@@ -157,31 +158,63 @@ def is_building_asset(asset_name: str) -> bool:
     return is_building_prompt(asset_name)
 
 
-# Where the crops analyzed by the model come from, in the order the GUI shows.
+# Where the images analyzed by the model come from, in the order the GUI
+# shows them and the model receives them. Several can be used together: each
+# one adds its images to the assets and the model sees them all.
+#
+# ``group`` separates imagery collected by the RAPID Facility (``'rapid'``)
+# from imagery anyone can fetch (``'public'``). ``requires`` names what must
+# be at hand before the source can be used: a loaded orthomosaic
+# (``'raster'``), a folder of drone photos (``'drone'``) or assets that were
+# discovered along a street survey (``'street_objects'``).
 IMAGERY_SOURCES: dict[str, dict[str, Any]] = {
     'aerial': {
-        'label': 'Aerial crops from the loaded image',
-        'description': 'Crop the loaded orthomosaic around each asset footprint.',
+        'label': 'RAPID aerial imagery',
+        'description': 'Crops of the loaded orthomosaic around each asset.',
+        'group': 'rapid',
+        'requires': 'raster',
+        'needs_token': False,
+        'supports_outline': True,
+    },
+    'mapillary': {
+        'label': 'RAPID street-level imagery',
+        'description': 'Views of each asset from a Mapillary street survey (token).',
+        'group': 'rapid',
+        'requires': None,
+        'needs_token': True,
+        'supports_outline': False,
+    },
+    'mapillary_objects': {
+        'label': 'RAPID street-level object crops',
+        'description': 'Closest views of objects discovered along a street survey.',
+        'group': 'rapid',
+        'requires': 'street_objects',
+        'needs_token': True,
+        'supports_outline': True,
+    },
+    'drone': {
+        'label': 'RAPID oblique imagery',
+        'description': 'The drone photos that show each asset best, cropped to it.',
+        'group': 'rapid',
+        'requires': 'drone',
+        'needs_token': False,
+        'supports_outline': True,
+    },
+    'basemap': {
+        'label': 'Satellite imagery',
+        'description': 'Bing or Google satellite crops around each asset; no key.',
+        'group': 'public',
+        'requires': None,
         'needs_token': False,
         'supports_outline': True,
     },
     'google_streetview': {
         'label': 'Google Street View',
-        'description': 'Nearest official panorama cropped to the footprint; no key.',
+        'description': 'Nearest official panorama cropped to the asset; no key.',
+        'group': 'public',
+        'requires': None,
         'needs_token': False,
         'supports_outline': False,
-    },
-    'mapillary': {
-        'label': 'Mapillary panoramas',
-        'description': 'Views of each footprint from a Mapillary survey (token).',
-        'needs_token': True,
-        'supports_outline': False,
-    },
-    'mapillary_objects': {
-        'label': 'Mapillary object crops',
-        'description': 'Closest views of objects discovered along a street survey.',
-        'needs_token': True,
-        'supports_outline': True,
     },
 }
 
@@ -349,6 +382,10 @@ class InferenceSettings:
     ``raster_path`` is only needed for the ``'aerial'`` imagery source, which
     crops it; the street-level sources fetch their own imagery, so a survey
     over a box picked on the map can be analyzed without loading any image.
+
+    ``imagery`` is one :data:`IMAGERY_SOURCES` key or several. With several,
+    every source adds its images to the assets and the model is shown all of
+    them together, in the order of :data:`IMAGERY_SOURCES`.
     """
 
     raster_path: Path | None
@@ -364,6 +401,18 @@ class InferenceSettings:
     max_tokens: int | None = None
     json_mode: bool = False
     load_in_4bit: bool = True
+    #: A second model for the answers the first one is not sure of. It is
+    #: asked when ``fallback_model_id`` or ``fallback_backend`` is set; an
+    #: empty backend means the same one, an empty model its default.
+    fallback_model_id: str = ''
+    fallback_backend: str = ''
+    #: Key of the fallback backend; empty reuses ``api_key`` on the same
+    #: backend and the environment on another.
+    fallback_api_key: str = ''
+    #: What makes an answer unsure (see ``rapidtools.processing.FallbackRule``).
+    fallback_min_confidence: float | str | None = 'high'
+    fallback_answers: dict[str, list[Any]] | None = None
+    fallback_expected: dict[str, list[Any]] | None = None
     overlay_asset_outline: bool = True
     outline_shape: str = 'geometry'
     outline_buffer: float | str = 0
@@ -371,9 +420,9 @@ class InferenceSettings:
     outline_color: str = 'red'
     image_prefix: str = 'aerial'
     only_analyze_inference_crops: bool = True
-    # Where the analyzed crops come from (an IMAGERY_SOURCES key) and the
-    # options of the street-level extractors:
-    imagery: str = 'aerial'
+    # Where the analyzed crops come from (one IMAGERY_SOURCES key or several)
+    # and the options of the extractors:
+    imagery: str | Sequence[str] = 'aerial'
     min_footprint_coverage: float | None = None
     pad_edges: bool | None = None
     street_search_radius_m: float = 50.0
@@ -386,6 +435,27 @@ class InferenceSettings:
     mapillary_max_images: int = 4
     object_image_size: str = '2048'
     object_crop_buffer: float | str = '25%'
+    #: Folder of drone photos for the ``'drone'`` source (searched with its
+    #: sub-folders).
+    drone_dir: Path | None = None
+    #: Most photos per asset; ``None`` keeps as many as it takes to show
+    #: what the flight captured of it.
+    drone_max_views: int | None = None
+    #: Longer side of a drone crop in pixels; ``None`` keeps the photo's
+    #: resolution.
+    drone_max_crop_px: int | None = 2048
+    #: Provider and zoom of the ``'basemap'`` source, and a stitched GeoTIFF
+    #: to crop instead of downloading one over the assets.
+    basemap_provider: str = 'bing'
+    basemap_zoom: int = 19
+    basemap_raster: Path | None = None
+
+    @property
+    def imagery_sources(self) -> tuple[str, ...]:
+        """The chosen imagery sources, in the order of :data:`IMAGERY_SOURCES`."""
+        if isinstance(self.imagery, str):
+            return (self.imagery,)
+        return tuple(self.imagery)
 
     def __post_init__(self) -> None:
         """
@@ -402,25 +472,60 @@ class InferenceSettings:
         self.output_dir = Path(self.output_dir)
         if not self.prompt.strip():
             raise ValueError('An inference prompt is required.')
-        self.imagery = str(self.imagery or 'aerial').strip().lower()
-        if self.imagery not in IMAGERY_SOURCES:
+        given = (
+            [self.imagery or 'aerial']
+            if isinstance(self.imagery, str) or self.imagery is None
+            else list(self.imagery)
+        )
+        chosen = {str(v).strip().lower() for v in given}
+        unknown = sorted(chosen - set(IMAGERY_SOURCES))
+        if unknown or not chosen:
             raise ValueError(
-                f'imagery must be one of {tuple(IMAGERY_SOURCES)}, '
+                f'imagery must be one or several of {tuple(IMAGERY_SOURCES)}, '
                 f'got {self.imagery!r}.'
             )
-        if self.imagery == 'aerial' and self.raster_path is None:
+        sources = tuple(key for key in IMAGERY_SOURCES if key in chosen)
+        # One source stays a plain string, as job files have always had it:
+        self.imagery = sources[0] if len(sources) == 1 else sources
+        if 'aerial' in sources and self.raster_path is None:
             raise ValueError(
-                'Aerial crops need an image: load one in step 1, or choose a '
-                'street-level imagery source.'
+                'Aerial crops need an image: load one in step 1, or choose '
+                'another imagery source.'
             )
-        if (
-            IMAGERY_SOURCES[self.imagery]['needs_token']
-            and not str(self.mapillary_token).strip()
-        ):
+        if self.drone_dir is not None:
+            self.drone_dir = Path(self.drone_dir)
+        if 'drone' in sources and self.drone_dir is None:
             raise ValueError(
-                f'A Mapillary access token is required for '
-                f'{IMAGERY_SOURCES[self.imagery]["label"]}.'
+                'Oblique imagery needs a folder of drone photos: load one in '
+                'step 1, or choose another imagery source.'
             )
+        if self.drone_max_views is not None and self.drone_max_views < 1:
+            raise ValueError('drone_max_views must be at least 1.')
+        if self.drone_max_crop_px is not None and self.drone_max_crop_px < 64:
+            raise ValueError('drone_max_crop_px must be at least 64.')
+        if self.basemap_raster is not None:
+            self.basemap_raster = Path(self.basemap_raster)
+        self.basemap_provider = str(self.basemap_provider or 'bing').strip().lower()
+        if self.basemap_provider not in BASEMAP_PROVIDERS:
+            raise ValueError(
+                f'basemap_provider must be one of {tuple(BASEMAP_PROVIDERS)}, '
+                f'got {self.basemap_provider!r}.'
+            )
+        top_zoom = BASEMAP_PROVIDERS[self.basemap_provider]['max_zoom']
+        if not 10 <= self.basemap_zoom <= top_zoom:
+            raise ValueError(
+                f'basemap_zoom must be between 10 and {top_zoom} for '
+                f'{BASEMAP_PROVIDERS[self.basemap_provider]["label"]}.'
+            )
+        for key in sources:
+            if (
+                IMAGERY_SOURCES[key]['needs_token']
+                and not str(self.mapillary_token).strip()
+            ):
+                raise ValueError(
+                    f'A Mapillary access token is required for '
+                    f'{IMAGERY_SOURCES[key]["label"]}.'
+                )
         if self.min_footprint_coverage is not None and not (
             0.0 <= float(self.min_footprint_coverage) <= 1.0
         ):
@@ -969,15 +1074,23 @@ class AssetAnalysisWorkflow:
             if settings.raster_path is not None
             else None
         )
-        if settings.imagery == 'aerial' and (
-            raster_path is None or not raster_path.is_file()
-        ):
+        sources = settings.imagery_sources
+        if 'aerial' in sources and (raster_path is None or not raster_path.is_file()):
             raise FileNotFoundError(f'Raster not found: {raster_path}')
+        if 'drone' in sources and not (
+            settings.drone_dir is not None and settings.drone_dir.expanduser().is_dir()
+        ):
+            raise FileNotFoundError(
+                f'Drone photo folder not found: {settings.drone_dir}'
+            )
         output_dir = settings.output_dir.expanduser().resolve()
         output_dir.mkdir(parents=True, exist_ok=True)
         image_dir = (output_dir / 'inference_imagery').resolve()
 
-        extractor = self._build_extractor(settings, raster_path, image_dir)
+        extractors = [
+            self._build_extractor(settings, raster_path, image_dir, source, collection)
+            for source in sources
+        ]
 
         # Detection may have attached basemap crops to the assets; restrict the
         # VLM to the crops produced for inference unless the user opts out.
@@ -994,7 +1107,8 @@ class AssetAnalysisWorkflow:
         analyzer = self._build_analyzer(settings, image_filter, self._cancel_event)
 
         pipeline = Pipeline(cancel_event=self._cancel_event)
-        pipeline.add_step(extractor)
+        for extractor in extractors:
+            pipeline.add_step(extractor)
         pipeline.add_step(analyzer)
 
         # Detected assets already carry attributes (asset_type, source_model...),
@@ -1036,13 +1150,28 @@ class AssetAnalysisWorkflow:
         )
 
     def _build_extractor(
-        self, settings: InferenceSettings, raster_path: Path | None, image_dir: Path
+        self,
+        settings: InferenceSettings,
+        raster_path: Path | None,
+        image_dir: Path,
+        source: str | None = None,
+        collection: PhysicalAssetCollection | None = None,
     ):
         """
-        Instantiate the imagery extractor for ``settings.imagery``.
+        Instantiate the imagery extractor of one imagery source.
 
         Every extractor writes below ``image_dir`` so the inference-crop
         filter of :meth:`analyze` applies to all of them.
+
+        Args:
+            settings (InferenceSettings): The inference options.
+            raster_path (Path | None): The loaded orthomosaic, for
+                ``'aerial'``.
+            image_dir (Path): Folder the crops are written below.
+            source (str | None): An :data:`IMAGERY_SOURCES` key. ``None``
+                uses the first source of ``settings``.
+            collection (PhysicalAssetCollection | None): The assets, whose
+                extent a ``'basemap'`` download covers.
         """
         from rapidtools import (
             AerialImageryExtractor,
@@ -1051,6 +1180,8 @@ class AssetAnalysisWorkflow:
             MapillaryObjectImageExtractor,
         )
 
+        source = source or settings.imagery_sources[0]
+
         outline: _OutlineKwargs = {
             'overlay_asset_outline': settings.overlay_asset_outline,
             'outline_shape': settings.outline_shape,
@@ -1058,7 +1189,7 @@ class AssetAnalysisWorkflow:
             'outline_width': settings.outline_width,
             'outline_color': settings.outline_color,
         }
-        if settings.imagery == 'aerial':
+        if source == 'aerial':
             assert raster_path is not None  # checked by analyze()
             return AerialImageryExtractor(
                 dataset=raster_path,
@@ -1070,7 +1201,37 @@ class AssetAnalysisWorkflow:
                 cancel_event=self._cancel_event,
                 **outline,
             )
-        if settings.imagery == 'google_streetview':
+        if source == 'basemap':
+            satellite = self._basemap_for_assets(settings, collection)
+            return AerialImageryExtractor(
+                dataset=satellite,
+                save_directory=image_dir / 'satellite',
+                image_prefix=settings.basemap_provider,
+                keep_multiple_copies=True,
+                min_footprint_coverage=settings.min_footprint_coverage,
+                pad_edges=settings.pad_edges,
+                cancel_event=self._cancel_event,
+                **outline,
+            )
+        if source == 'drone':
+            from rapidtools.processing import DroneImageExtractor
+
+            assert settings.drone_dir is not None  # checked by analyze()
+            cameras = read_drone_folder(settings.drone_dir.expanduser().resolve())
+            self._progress(
+                f'Choosing drone photos of each asset from {len(cameras):,} photos...'
+            )
+            return DroneImageExtractor(
+                cameras,
+                save_directory=image_dir / 'drone',
+                max_views=settings.drone_max_views,
+                max_crop_px=settings.drone_max_crop_px,
+                overlay_asset_outline=settings.overlay_asset_outline,
+                outline_color=settings.outline_color,
+                image_prefix='drone',
+                cancel_event=self._cancel_event,
+            )
+        if source == 'google_streetview':
             self._progress('Fetching Google Street View panoramas...')
             return GoogleStreetViewImageExtractor(
                 save_directory=image_dir / 'streetview',
@@ -1081,7 +1242,7 @@ class AssetAnalysisWorkflow:
                 max_workers=settings.max_workers,
                 cancel_event=self._cancel_event,
             )
-        if settings.imagery == 'mapillary':
+        if source == 'mapillary':
             self._progress('Fetching Mapillary panoramas...')
             return MapillaryImageExtractor(
                 access_token=settings.mapillary_token.strip(),
@@ -1106,6 +1267,68 @@ class AssetAnalysisWorkflow:
             max_workers=settings.max_workers,
             cancel_event=self._cancel_event,
             **outline,
+        )
+
+    def _basemap_for_assets(
+        self,
+        settings: InferenceSettings,
+        collection: PhysicalAssetCollection | None,
+    ) -> Path:
+        """
+        Return a satellite GeoTIFF that covers the assets.
+
+        ``settings.basemap_raster`` is used when it exists (the interface
+        passes the basemap it already downloaded for the same provider).
+        Otherwise the tiles over the extent of the assets, plus a margin for
+        the crops, are stitched at ``settings.basemap_zoom``, or at the
+        finest lower zoom that stays within :data:`MAX_BASEMAP_TILES`.
+
+        Raises:
+            ValueError: If there are no assets to cover, or their extent is
+                too large for satellite crops.
+        """
+        if settings.basemap_raster is not None:
+            existing = settings.basemap_raster.expanduser().resolve()
+            if existing.is_file():
+                return existing
+        if collection is None or len(collection) == 0:
+            raise ValueError('Satellite crops need assets to cover.')
+        boxes = [asset.geometry.bounds for asset in collection]
+        south = min(b[1] for b in boxes)
+        north = max(b[3] for b in boxes)
+        # About 60 m around the assets, so crops at the edge are complete:
+        pad_lat = 60.0 / 111_320.0
+        pad_lon = pad_lat / max(0.1, math.cos(math.radians((south + north) / 2)))
+        bounds = (
+            min(b[0] for b in boxes) - pad_lon,
+            south - pad_lat,
+            max(b[2] for b in boxes) + pad_lon,
+            north + pad_lat,
+        )
+        zoom = settings.basemap_zoom
+        while zoom > 16 and estimate_tile_count(bounds, zoom) > MAX_BASEMAP_TILES:
+            zoom -= 1
+        if estimate_tile_count(bounds, zoom) > MAX_BASEMAP_TILES:
+            raise ValueError(
+                'The assets are spread over too large an area for satellite '
+                'crops in one run. Analyze them in smaller groups, or '
+                'download satellite imagery of the area in step 1 first.'
+            )
+        if zoom < settings.basemap_zoom:
+            self._progress(
+                f'The assets span a large area: using zoom {zoom} instead of '
+                f'{settings.basemap_zoom} for the satellite crops.'
+            )
+        return self.download_basemap(
+            RegionImagerySettings(
+                output_dir=settings.output_dir,
+                provider=settings.basemap_provider,
+                zoom=zoom,
+                min_lon=bounds[0],
+                min_lat=bounds[1],
+                max_lon=bounds[2],
+                max_lat=bounds[3],
+            )
         )
 
     @staticmethod
@@ -1155,7 +1378,7 @@ class AssetAnalysisWorkflow:
         provider is supported without backend-specific code.
         """
         from rapidtools.models import GenerationConfig, load
-        from rapidtools.processing import AssetAnalyzer
+        from rapidtools.processing import AssetAnalyzer, FallbackRule
 
         info = PROVIDERS[settings.backend]
         model = load(
@@ -1171,6 +1394,32 @@ class AssetAnalysisWorkflow:
             ),
         )
 
+        fallback_model = fallback_when = None
+        if settings.fallback_model_id.strip() or settings.fallback_backend.strip():
+            backend = settings.fallback_backend.strip() or settings.backend
+            if backend not in MODEL_BACKENDS:
+                raise ValueError(f'Unknown fallback backend: {backend!r}')
+            api_key = settings.fallback_api_key
+            if not api_key.strip() and backend == settings.backend:
+                api_key = settings.api_key
+            fallback_model = load(
+                backend,
+                **cls._model_kwargs(
+                    backend,
+                    settings.fallback_model_id.strip(),
+                    api_key,
+                    settings.load_in_4bit,
+                    settings.temperature,
+                    settings.max_tokens,
+                    settings.max_workers,
+                ),
+            )
+            fallback_when = FallbackRule(
+                min_confidence=settings.fallback_min_confidence or None,
+                answers=settings.fallback_answers or None,
+                expected=settings.fallback_expected or None,
+            )
+
         return AssetAnalyzer(
             model,
             prompt=settings.prompt,
@@ -1179,6 +1428,8 @@ class AssetAnalysisWorkflow:
             image_filter=image_filter,
             cancel_event=cancel_event,
             generation=GenerationConfig(json_mode=settings.json_mode),
+            fallback_model=fallback_model,
+            fallback_when=fallback_when,
         )
 
     # ------------------------------------------------------------- basemap
