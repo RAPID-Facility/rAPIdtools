@@ -99,6 +99,22 @@ minor releases may change public APIs.
   run kept the half precision meant for GPU memory, which a CPU computes
   very slowly: SAM 3 needed 819 seconds for one 512-pixel crop and needs 30
   now. `device='cpu'` gets the same settings.
+- **A GUI and prompt builder worded for any asset and any question.** The
+  prompt the page starts with asks what the outlined asset is and what
+  condition it is in, where it used to ask for a damage level. The prompt
+  builder starts from a `Condition` field, and its placeholders, common edge
+  cases and assistant no longer assume buildings or damage: the assistant
+  is told that the task can be a type, a material, a condition, a count or
+  a change. `PromptSpec.asset` defaults to `'asset'` (was `'building'`), and
+  a prompt without an objective says "describe the primary asset". The
+  imagery cards no longer say "no key".
+- **No Mapillary token to enter in the GUI.** The two token fields and the
+  *RAPID token* button are gone. The server downloads RAPID's token when a
+  street survey is first read and keeps it in memory, so it is no longer
+  sent to the page, kept in the browser's saved form, put in request URLs or
+  saved as `mapillary_token.txt` in the output folder; `POST
+  /api/mapillary_token`, which returned it, is removed. A request body can
+  still carry `mapillary_token` to use another token.
 - **A map in the GUI that keeps up with zooming.** Zooming in or out now
   shows imagery at once, drawn from the tiles already loaded, and sharpens
   as the tiles of the new level arrive; before, the view went blank until

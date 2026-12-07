@@ -86,8 +86,7 @@ Step 2 has three cards.
 - Discover objects along a street survey. Type plain-English classes such
   as ``vehicles, utility poles, fire hydrants``, and the interface finds
   them in every Mapillary image within the extent, removes the survey
-  vehicle and places each object on the map. This needs a Mapillary token;
-  *RAPID token* fills in the one the examples use.
+  vehicle and places each object on the map.
 - Load a GeoJSON file with the asset locations.
 
 **Imagery for analysis.** This decides what the model sees. Pick one kind
@@ -109,21 +108,21 @@ selects aerial crops, and a folder of drone photos alone selects them.
      - A crop around each asset, with ``min_footprint_coverage`` and edge
        padding
    * - RAPID street-level imagery
-     - A Mapillary street survey (token)
-     - Panoramas of each footprint, or the closest views of each object
+     - A Mapillary street survey
+     - Panoramas of each asset, or the closest views of each object
        that was discovered along the survey
    * - RAPID oblique imagery
      - The drone photos of a folder loaded in step 1
-     - The photos that together show the most of each asset's walls and
-       roof, cropped to it
+     - The photos that together show the most of each asset, from every
+       side and from above, cropped to it
    * - Satellite imagery
-     - Bing or Google, no key
+     - Bing or Google
      - A crop around each asset. An image of the same provider that is
        already downloaded is reused. Otherwise the tiles over the assets are
        fetched when the analysis starts
    * - Google Street View
-     - The nearest official panorama, no key
-     - The panorama cropped to each footprint
+     - The nearest official panorama
+     - The panorama cropped to each asset
 
 Where an outline can be drawn on the crop, you choose its shape (the
 geometry, its bounding box, corner brackets and so on), buffer, width and
@@ -141,9 +140,14 @@ the limit) until you type your own value. *Advanced options* also takes a
 second model of the same backend for unsure answers: assets the first model
 fails on, or answers with a confidence below the level you pick, are sent to
 it and its answer replaces the first (see
-:doc:`user_guide/vision_language_models`). The prompt can come from a file,
-from the sample library (aerial damage, street-level damage, street-level
-recovery) or from the prompt builder described below.
+:doc:`user_guide/vision_language_models`).
+
+The prompt can ask anything the images show about an asset: what it is, a
+material, a condition, a count, a change. The one the page starts with asks
+what the outlined asset is and what condition it is in. A prompt can also
+come from a file, from the sample library (RAPID's prompts for wildfire
+damage from the air and from the street, and for recovery from the street)
+or from the prompt builder described below.
 
 While a job runs, its progress and log stream into the page. **Cancel**
 stops detection or inference at the next tile or batch and keeps what has
@@ -175,7 +179,7 @@ parts:
    to take, what to ignore, and how the asset is marked on the crop (filled
    in from your outline settings).
 2. **Output fields**: each field becomes one line of the output format and
-   one attribute on every asset (``gemini_chs_level``, ...). A field can be
+   one attribute on every asset (``gemini_condition``, ...). A field can be
    a category, a number, free text or yes/no, and one checkbox switches the
    format to JSON.
 3. **Class indicators**: for every option of the main field, a name, a
@@ -197,8 +201,9 @@ The dialog's assistant can use any rAPIdtools model, text only. By default
 it uses the analysis model you selected, with its key; it can also use a
 local Gemma 4 or Qwen checkpoint on your own machine. It can:
 
-- **Draft** a complete prompt from one line ("grade roof damage of houses
-  after a hurricane into four levels").
+- **Draft** a complete prompt from one line ("classify the roof material of
+  each building", "rate pavement condition in four levels", "say whether a
+  vehicle is burned").
 - **Refine** the current prompt as you instruct ("add a confidence field from
   1 to 3").
 - **Suggest** visual indicators for one class.
@@ -299,8 +304,16 @@ interface:
 
    rapidtools-job run output/jobs/20261124T154952Z-74fa-detection.json
 
-API keys and tokens typed into the page are never written into job files.
-They appear there as ``{"$secret": ...}`` references instead.
+API keys typed into the page are never written into job files. They appear
+there as ``{"$secret": ...}`` references instead.
+
+Mapillary needs an access token, and the interface does not ask for one. The
+server downloads RAPID's token the first time a street survey is read and
+keeps it in memory: it is not sent to the page, saved in the output folder,
+written into job files or shown in the log. The same token is what
+``download_dataset('mapillary_token')`` returns for scripts. A script that
+posts to ``/api/street/discover`` or ``/api/infer`` can still send
+``mapillary_token`` to use a token of its own.
 :doc:`json_interface` describes the format and every step type.
 
 Scripting the same workflow
@@ -354,7 +367,7 @@ and :class:`~rapidtools.gui.PromptAssistant`:
    print(assemble_prompt(spec))
 
    assistant = PromptAssistant(load('gemma4'))          # or load('gemini', api_key=...)
-   spec = assistant.draft('grade roof damage of houses after a hurricane into four levels')
+   spec = assistant.draft('rate the pavement condition of each road segment in four levels')
    spec.rubric[0].indicators = assistant.suggest_indicators(spec, spec.rubric[0].value)
    print(assistant.review(assemble_prompt(spec)))
 

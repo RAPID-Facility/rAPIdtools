@@ -86,7 +86,8 @@
   .btn.danger { color: var(--err); border-color: #f0c2c2; }
   .btn.sm { padding: 6px 10px; font-weight: 500; }
   .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
-  .seg { display: inline-flex; border: 1px solid #cfd6e1; border-radius: 8px; overflow: hidden; background: #fff; }
+  /* Never narrower than its longest word (a squeezed group cut "Google" to "Go"), never wider than its container: long labels wrap. */
+  .seg { display: inline-flex; min-width: min-content; max-width: 100%; border: 1px solid #cfd6e1; border-radius: 8px; overflow: hidden; background: #fff; }
   .seg button { border: 0; background: transparent; padding: 7px 12px; font-weight: 600; color: var(--muted); }
   .seg button.on { background: var(--accent); color: #fff; }
   details.adv { border-top: 1px dashed var(--line); margin-top: 10px; padding-top: 8px; }
@@ -334,7 +335,7 @@
         <div class="choice-grid" id="start-grid">
           <button class="choice selected" data-start="area"><div class="icon">🗺️</div><div><div class="title">Select an area on the map</div><div class="desc">Draw a box, then download satellite imagery for it or discover objects along the street survey.</div></div></button>
           <button class="choice" data-start="local"><div class="icon">💻</div><div><div class="title">Load my own imagery</div><div class="desc">An orthomosaic, or a folder that holds orthomosaics and drone photos.</div></div></button>
-          <button class="choice" data-start="sample"><div class="icon">⬇️</div><div><div class="title">Download a UW RAPID sample</div><div class="desc">Post-event imagery such as the 2025 Eaton Fire in Altadena, CA.</div></div></button>
+          <button class="choice" data-start="sample"><div class="icon">⬇️</div><div><div class="title">Download a UW RAPID sample</div><div class="desc">RAPID datasets such as the imagery of the 2025 Eaton Fire in Altadena, CA.</div></div></button>
           <button class="choice" data-start="tacc" disabled><div class="icon">🏛️</div><div><div class="title">Get from TACC <span class="pill warn">Coming soon</span></div><div class="desc">UW RAPID datasets hosted on the DesignSafe / TACC data depot.</div></div></button>
         </div>
       </div>
@@ -411,7 +412,7 @@
             <select id="sample-name" class="grow"></select>
             <button class="btn primary" id="btn-download-sample">Download</button>
           </div>
-          <div class="hint">Post-event imagery such as the 2025 Eaton Fire in Altadena, CA. Files are about 1–2 GB and are saved to the working folder below.</div>
+          <div class="hint">RAPID datasets such as the imagery of the 2025 Eaton Fire in Altadena, CA. Files are about 1–2 GB and are saved to the working folder below.</div>
         </div>
       </div>
 
@@ -446,7 +447,7 @@
         <div id="asset-detect" style="margin-top:12px">
           <div class="field">
             <label>Assets to detect</label>
-            <input class="input" id="assets" value="building" placeholder="building, tree, swimming pool">
+            <input class="input" id="assets" value="building" placeholder="building, road, vehicle, tree, swimming pool">
             <div class="hint">Free-form text. Separate several assets with commas.</div>
           </div>
           <details class="adv">
@@ -458,7 +459,7 @@
               </div>
               <div class="field">
                 <label>Detect assets in</label>
-                <div class="check"><input type="radio" name="source" id="src-bing" value="bing" checked><label for="src-bing" style="margin:0;font-weight:500;color:var(--ink)">Bing basemap over the image extent (pre-disaster appearance)</label></div>
+                <div class="check"><input type="radio" name="source" id="src-bing" value="bing" checked><label for="src-bing" style="margin:0;font-weight:500;color:var(--ink)">Bing satellite basemap over the image extent (taken on another date than the loaded image)</label></div>
                 <div class="check"><input type="radio" name="source" id="src-google" value="google"><label for="src-google" style="margin:0;font-weight:500;color:var(--ink)">Google satellite basemap over the image extent</label></div>
                 <div class="check"><input type="radio" name="source" id="src-recon" value="recon"><label for="src-recon" style="margin:0;font-weight:500;color:var(--ink)">The loaded image itself</label></div>
               </div>
@@ -498,14 +499,6 @@
               <div class="row" style="margin-top:6px"><button class="btn" id="btn-map-street">🗺️ Show on map</button><span class="hint" style="margin:0 0 0 8px">Follows the box drawn on the map. Objects outside the loaded image still appear in the table, the GeoJSON and on the map.</span></div>
             </div>
           </div>
-          <div class="field">
-            <label>Mapillary access token</label>
-            <div class="row">
-              <input class="input grow" type="password" id="street-token" placeholder="MLY|..." autocomplete="off" data-sync="mly-token">
-              <button class="btn" data-textfile="street-token" data-kind="text">From file…</button>
-              <button class="btn" data-mly-token="street-token" title="Download the token used by the rapidtools examples">RAPID token</button>
-            </div>
-          </div>
           <details class="adv">
             <summary>Advanced options</summary>
             <div class="body">
@@ -541,14 +534,6 @@
         <h2>Imagery for analysis <span class="hint" style="margin:0;font-weight:500">pick one or several</span></h2>
         <div id="imagery"></div>
         <div class="hint" id="imagery-hint" style="margin-top:8px"></div>
-        <div class="field" id="field-mly-token" style="display:none">
-          <label>Mapillary access token</label>
-          <div class="row">
-            <input class="input grow" type="password" id="mly-token" placeholder="MLY|..." autocomplete="off" data-sync="street-token">
-            <button class="btn" data-textfile="mly-token" data-kind="text">From file…</button>
-            <button class="btn" data-mly-token="mly-token" title="Download the token used by the rapidtools examples">RAPID token</button>
-          </div>
-        </div>
         <details class="adv" id="imagery-adv">
           <summary>Advanced options</summary>
           <div class="body">
@@ -566,13 +551,13 @@
             <div class="field"><label>Most photos per asset</label><input class="input" type="number" id="drone-views" min="1" max="24" placeholder="blank = as many as it takes"></div>
             <div class="field"><label>Longest crop side (px)</label><input class="input" type="number" id="drone-crop" value="2048" min="64" step="64" placeholder="blank = full resolution"></div>
           </div>
-          <div class="hint">For each asset the photos that together show the most of its walls and roof are chosen and cropped to it.</div>
+          <div class="hint">For each asset the photos that together show the most of it, from every side and from above, are chosen and cropped to it.</div>
         </div>
         <div class="imagery-opts" id="imagery-aerial">
           <details class="adv">
             <summary>Edge handling</summary>
             <div class="body grid2">
-              <div class="field"><label>Min. footprint coverage (0–1)</label><input class="input" id="min-coverage" placeholder="e.g. 0.6 (blank = default)"></div>
+              <div class="field"><label>Min. share of the asset in the image (0–1)</label><input class="input" id="min-coverage" placeholder="e.g. 0.6 (blank = default)"></div>
               <div class="check" style="margin-top:22px"><input type="checkbox" id="pad-edges" checked><label for="pad-edges" style="margin:0;font-weight:500;color:var(--ink)">Pad crops at the image edge</label></div>
             </div>
           </details>
@@ -584,7 +569,7 @@
             <div class="field"><label>Images per asset</label><input class="input" type="number" id="gsv-images" value="1" min="1" max="8"></div>
             <div class="field"><label>Vertical crop (top–bottom)</label><div class="row"><input class="input" id="gsv-top" value="0.2"><input class="input" id="gsv-bottom" value="0.9"></div></div>
           </div>
-          <div class="hint">The nearest official panorama is cropped to the footprint; 0.2–0.9 trims the sky and the camera car.</div>
+          <div class="hint">The nearest official panorama is cropped to the asset; 0.2–0.9 trims the sky and the camera car.</div>
         </div>
         <div class="imagery-opts" id="imagery-mapillary">
           <div class="label">RAPID street-level imagery</div>
@@ -668,7 +653,7 @@
           <select id="sample-prompt" class="input" style="width:auto; padding:6px 8px"></select>
           <button class="btn sm" id="btn-sample-prompt">Load sample</button>
         </div>
-        <div class="hint" id="prompt-hint" style="margin-top:8px">The builder walks you through task, output fields, class indicators and edge cases, and can draft the whole prompt with a language model.</div>
+        <div class="hint" id="prompt-hint" style="margin-top:8px">Ask anything the images can show about an asset: what it is, a material, a condition, a count, a change. Each <code>Name: [options]</code> line of the output format becomes an attribute of every asset. The builder walks you through task, output fields, class indicators and edge cases, and can draft the whole prompt with a language model.</div>
       </div>
 
       <div class="card">
@@ -810,14 +795,14 @@
       <section class="b-form">
         <div class="panel active" id="bpanel-1">
           <h4>What is the model looking at, and what should it decide?</h4>
-          <p class="lead">These sentences become the <b>TASK</b> line. Be specific about the asset and the decision; the assistant on the right can draft everything from a one-line description.</p>
+          <p class="lead">These sentences become the <b>TASK</b> line. Be specific about the asset and what you want to know about it; the assistant on the right can draft everything from a one-line description.</p>
           <div class="grid2">
-            <div class="field"><label>Asset</label><input class="input" id="b-asset" placeholder="building, vehicle, utility pole"></div>
-            <div class="field"><label>Imagery</label><select class="input" id="b-imagery"><option value="aerial">Aerial / satellite crop</option><option value="street">Street-level image</option><option value="multi-temporal street">Several street-level images over time</option></select></div>
+            <div class="field"><label>Asset</label><input class="input" id="b-asset" placeholder="building, road, vehicle, utility pole, tree"></div>
+            <div class="field"><label>Imagery</label><select class="input" id="b-imagery"><option value="aerial">Aerial, satellite or drone images</option><option value="street">Street-level image</option><option value="multi-temporal street">Several street-level images over time</option></select></div>
           </div>
-          <div class="field"><label>Objective</label><textarea id="b-objective" placeholder="assign a CHS Level (0–4) to the primary building structure based on the index below"></textarea><div class="hint">Completes "Analyze each provided image and …".</div></div>
-          <div class="field"><label>Expert role</label><input class="input" id="b-persona" placeholder="an expert in forensic engineering and wildfire damage assessment"></div>
-          <div class="field"><label>Scope and things to ignore</label><textarea id="b-focus" placeholder="Do not focus on non-combustible materials. Ignore neighboring structures."></textarea></div>
+          <div class="field"><label>Objective</label><textarea id="b-objective" placeholder="classify the primary asset into one of the classes described below"></textarea><div class="hint">Completes "Analyze each provided image and …". Any question the images can answer works: a type, a material, a condition, a count, a change.</div></div>
+          <div class="field"><label>Expert role</label><input class="input" id="b-persona" placeholder="an expert in interpreting aerial and street-level imagery of infrastructure"></div>
+          <div class="field"><label>Scope and things to ignore</label><textarea id="b-focus" placeholder="Judge only the marked asset. Ignore its neighbors and anything outside the outline."></textarea></div>
           <div class="field"><label>How the asset is marked</label><div class="row"><input class="input grow" id="b-marking" placeholder="roughly marked with a red outline"><label class="check" style="margin:0" title="Fill from the outline settings of the analysis imagery"><input type="checkbox" id="b-marking-auto" checked> from settings</label></div></div>
         </div>
 
@@ -836,10 +821,10 @@
 
         <div class="panel" id="bpanel-3">
           <h4>Describe each class with visual indicators</h4>
-          <p class="lead">The rubric is what makes grades consistent. Give every option of the main field a name, a one-sentence meaning and 3–5 cues that are visible in the imagery.</p>
+          <p class="lead">The rubric is what makes answers consistent. Give every option of the main field a name, a one-sentence meaning and 3–5 cues that are visible in the imagery.</p>
           <div class="grid2">
             <div class="field"><label>Main field</label><select class="input" id="b-rubric-field"></select></div>
-            <div class="field"><label>Rubric heading</label><input class="input" id="b-rubric-title" placeholder="CHS COMBUSTION INDEX"></div>
+            <div class="field"><label>Rubric heading</label><input class="input" id="b-rubric-title" placeholder="CLASS DEFINITIONS"></div>
           </div>
           <div id="b-rubric"></div>
           <div class="hint" id="b-rubric-hint"></div>
@@ -848,23 +833,23 @@
         <div class="panel" id="bpanel-4">
           <h4>Analysis steps and edge cases</h4>
           <p class="lead">Steps tell the model the order to work in. Edge cases say what to answer when the image does not fit any class.</p>
-          <div class="field"><label>Analysis steps (one per line; leave empty for sensible defaults)</label><textarea id="b-steps" placeholder="Locate the primary building footprint marked with a red outline&#10;Apply the indicators below&#10;Assign the level with a brief justification"></textarea></div>
-          <div class="field"><label>Edge cases (one per line)</label><textarea id="b-edge" placeholder="Assign No Data if the site has been bulldozed."></textarea></div>
+          <div class="field"><label>Analysis steps (one per line; leave empty for sensible defaults)</label><textarea id="b-steps" placeholder="Locate the asset marked with a red outline&#10;Compare it with the class indicators below&#10;Assign the class with a brief justification"></textarea></div>
+          <div class="field"><label>Edge cases (one per line)</label><textarea id="b-edge" placeholder="Answer Unclear if the asset is hidden or the image is too poor to judge."></textarea></div>
           <div class="label">Common edge cases</div>
           <div class="chips" id="b-edge-chips">
-            <button class="chip" data-edge="Assign &quot;No Data&quot; if the site has been cleared, bulldozed or is under demolition so the original damage state cannot be judged.">Site cleared / bulldozed</button>
-            <button class="chip" data-edge="Assign &quot;No Data-Footprint Unclear&quot; if the image does not show a single mostly complete asset, for example when several complete footprints are visible.">Footprint unclear / several assets</button>
-            <button class="chip" data-edge="Assign &quot;Unclear&quot; if the asset is hidden by vegetation, vehicles, shadows or clouds and its condition cannot be assessed.">Occluded view</button>
+            <button class="chip" data-edge="Assign &quot;No Data&quot; if the asset is no longer there, for example because the site has been cleared or rebuilt, so the question cannot be answered.">Asset no longer there</button>
+            <button class="chip" data-edge="Assign &quot;No Data&quot; if the image does not show a single, mostly complete asset, for example when several assets are visible and none is clearly the marked one.">Asset unclear / several assets</button>
+            <button class="chip" data-edge="Assign &quot;Unclear&quot; if the asset is hidden by vegetation, vehicles, shadows or clouds and cannot be judged.">Occluded view</button>
             <button class="chip" data-edge="Assign &quot;Unclear&quot; if the image is too blurry, dark or low-resolution to judge the indicators.">Poor image quality</button>
-            <button class="chip" data-edge="If the marked outline does not match any structure, judge the structure closest to the center of the image.">Outline mismatch</button>
-            <button class="chip" data-edge="Do not confuse foreground barriers such as fences, gates and walls with the primary asset; judge the structure behind them.">Foreground barriers</button>
+            <button class="chip" data-edge="If the marked outline does not match any asset, judge the asset closest to the center of the image.">Outline mismatch</button>
+            <button class="chip" data-edge="Do not confuse foreground objects such as fences, parked vehicles and vegetation with the primary asset; judge the asset behind them.">Foreground objects</button>
           </div>
         </div>
 
         <div class="panel" id="bpanel-5">
           <h4>Review and use</h4>
           <p class="lead">The full prompt is on the right. Add optional background, ask the assistant for a critical review, then insert the prompt into the editor.</p>
-          <div class="field"><label>Context and background (optional)</label><textarea id="b-context" placeholder="Why the assessment matters, definitions the model should know, ..."></textarea></div>
+          <div class="field"><label>Context and background (optional)</label><textarea id="b-context" placeholder="Why the answer matters, definitions the model should know, ..."></textarea></div>
           <div class="hint" id="b-review-attrs"></div>
         </div>
       </section>
@@ -880,7 +865,7 @@
           <div class="row" id="assist-key-row" style="margin-bottom:6px; display:none">
             <input class="input grow" type="password" id="assist-key" placeholder="API key for this backend" autocomplete="off">
           </div>
-          <textarea id="assist-text" placeholder="Describe what you want to assess (e.g. 'grade roof damage of houses after a hurricane into four levels') or how to change the current prompt."></textarea>
+          <textarea id="assist-text" placeholder="Describe what you want to find out (e.g. 'classify the roof material of each building', 'rate pavement condition in four levels' or 'say whether a vehicle is burned') or how to change the current prompt."></textarea>
           <div class="actions">
             <button class="btn sm primary" data-assist="draft" title="Write the whole specification from the description">Draft</button>
             <button class="btn sm" data-assist="refine" title="Change the current specification as instructed">Refine</button>
@@ -914,7 +899,14 @@
   const DETECTION_KEYS = new Set(['asset_type', 'source_model', 'extraction_scale', 'class', 'label', 'source', 'confidence', 'n_observations', 'n_images', 'localization', 'observations', 'position_rms_m', 'min_range_m', 'sequence_ids', 'first_seen', 'last_seen']);
   const HIDDEN_KEYS = new Set(['image_assets', 'observations']);
   const PALETTE = ['#ff5d5d','#ffb347','#ffe74c','#5ee08a','#4cc9f0','#7b8cff','#d67bff','#ff7ab6','#9ee37d','#f4a261','#8ecae6','#ffafcc'];
-  const DEFAULT_PROMPT = `You are an expert in post-disaster damage assessment. The primary asset is outlined in red. Describe its condition and assign a damage level.
+  const DEFAULT_PROMPT = `The primary asset is outlined in red. Say what it is and classify its condition.
+
+REQUIRED OUTPUT FORMAT:
+Asset: [what the outlined asset is, in a few words]
+Condition: [Good, Fair, Poor, Unclear]
+Justification: [2-3 sentences citing visual evidence]`;
+  // The starting prompt of earlier versions; a saved copy of it is replaced by the one above.
+  const EARLIER_DEFAULT_PROMPT = `You are an expert in post-disaster damage assessment. The primary asset is outlined in red. Describe its condition and assign a damage level.
 
 REQUIRED OUTPUT FORMAT:
 Damage Level: [None, Minor, Major, Destroyed]
@@ -1073,13 +1065,6 @@ Justification: [2-3 sentences citing visual evidence]`;
     else refreshImagery();
     updateRunButtons();
   }));
-  // Both Mapillary token fields hold the same value.
-  document.querySelectorAll('[data-sync]').forEach(el => el.addEventListener('input', () => { $(el.dataset.sync).value = el.value; }));
-  document.querySelectorAll('[data-mly-token]').forEach(b => b.addEventListener('click', () => run(async () => {
-    const r = await api('/api/mapillary_token', {});
-    $('street-token').value = r.token; $('mly-token').value = r.token; saveForm();
-    toast('RAPID Mapillary token loaded.', 'ok');
-  })));
 
   // ---- imagery for analysis
   // One card per kind of imagery; several can be picked, and the model is
@@ -1147,7 +1132,6 @@ Justification: [2-3 sentences citing visual evidence]`;
       // Satellite crops are cut like aerial ones, so they share the edge options.
       o.classList.toggle('open', sources.includes(k) || (k === 'aerial' && sources.includes('basemap')));
     });
-    $('field-mly-token').style.display = sources.some(k => imagerySpec(k).needs_token) ? '' : 'none';
     $('outline-block').style.display = sources.some(k => imagerySpec(k).supports_outline) ? '' : 'none';
     $('basemap-provider').querySelectorAll('button').forEach(x => x.classList.toggle('on', x.dataset.provider === basemapProvider));
     const onDisk = st.raster_origin === basemapProvider || st.detection_basemap === basemapProvider;
@@ -1264,7 +1248,7 @@ Justification: [2-3 sentences citing visual evidence]`;
   }
   function streetPayload() {
     const body = {
-      classes: $('street-classes').value, mapillary_token: $('street-token').value,
+      classes: $('street-classes').value,
       start_date: $('street-start').value, end_date: $('street-end').value, rapid_only: $('street-rapid').checked,
       frame_spacing_m: num('street-spacing'), min_observations: num('street-minobs'),
       camera_height_m: num('street-camera'), detection_source: $('street-detsource').value,
@@ -1285,7 +1269,7 @@ Justification: [2-3 sentences citing visual evidence]`;
       min_footprint_coverage: $('min-coverage').value, pad_edges: $('pad-edges').checked,
       street_search_radius_m: num('gsv-radius'), street_max_images: num('gsv-images'),
       street_crop_top: $('gsv-top').value, street_crop_bottom: $('gsv-bottom').value,
-      mapillary_token: $('mly-token').value, mapillary_start_date: $('mly-start').value, mapillary_end_date: $('mly-end').value,
+      mapillary_start_date: $('mly-start').value, mapillary_end_date: $('mly-end').value,
       mapillary_rapid_only: $('mly-rapid').checked,
       mapillary_max_images: imageryList().includes('mapillary_objects') ? num('obj-images') : num('mly-images'),
       object_image_size: $('obj-size').value, object_crop_buffer: $('obj-buffer').value,
@@ -1320,19 +1304,16 @@ Justification: [2-3 sentences citing visual evidence]`;
     $('next-1').disabled = !hasRaster && !M.box && !hasDrone;
     updateAreaCard();
     $('next-2').disabled = !hasAssets;
-    const needsToken = assetMode === 'street' || imageryList().some(k => imagerySpec(k).needs_token);
-    const hasToken = !!($('mly-token').value.trim() || $('street-token').value.trim());
     $('run-hint').textContent = !hasArea ? (assetMode === 'street' ? 'Draw an area on the map (step 1) or load an image: either defines the survey area.' : hasDrone ? 'Drone photos show assets but cannot be searched for them: download satellite imagery over the flight in step 1 to detect in, or choose “I have asset locations”.' : 'Load an image in step 1 first: detection runs over its extent.') :
       needsRaster && !hasRaster && hasAssets ? 'Aerial crops need an image from step 1. Choose another kind of imagery, or load an image.' :
-      needsToken && !hasToken ? 'A Mapillary access token is required for this imagery.' :
       assetMode === 'load' && !hasAssets ? 'Load an asset file above, then run inference.' :
       hasAssets ? `${st.collection.count} assets ready (${st.collection.source}).` : '';
   }
 
   // ------------------------------------------------------------ form persistence
   const PERSISTED = ['assets', 'asset-size', 'threshold', 'mask-threshold', 'regularize', 'instances', 'model-id', 'model-id-custom', 'max-workers', 'batch-size', 'load-4bit', 'temperature', 'max-tokens', 'json-mode', 'fallback-model-id', 'fallback-min-confidence', 'overlay-outline', 'outline-shape', 'outline-buffer', 'outline-width', 'outline-color', 'prompt', 'raster-path', 'geojson-path',
-    'street-classes', 'street-token', 'street-start', 'street-end', 'street-rapid', 'street-spacing', 'street-minobs', 'street-camera', 'street-detsource',
-    'min-coverage', 'pad-edges', 'gsv-radius', 'gsv-images', 'gsv-top', 'gsv-bottom', 'mly-token', 'mly-start', 'mly-end', 'mly-images', 'mly-rapid', 'obj-images', 'obj-size', 'obj-buffer', 'drone-views', 'drone-crop',
+    'street-classes', 'street-start', 'street-end', 'street-rapid', 'street-spacing', 'street-minobs', 'street-camera', 'street-detsource',
+    'min-coverage', 'pad-edges', 'gsv-radius', 'gsv-images', 'gsv-top', 'gsv-bottom', 'mly-start', 'mly-end', 'mly-images', 'mly-rapid', 'obj-images', 'obj-size', 'obj-buffer', 'drone-views', 'drone-crop',
     'region-zoom', 'bbox-min-lon', 'bbox-min-lat', 'bbox-max-lon', 'bbox-max-lat', 'region-geojson-path', 'sample-prompt',
     'sbox-min-lon', 'sbox-min-lat', 'sbox-max-lon', 'sbox-max-lat'];
   function saveForm() {
@@ -1345,7 +1326,10 @@ Justification: [2-3 sentences citing visual evidence]`;
   function restoreForm() {
     let data; try { data = JSON.parse(localStorage.getItem('rapidtools-gui-form') || 'null'); } catch (e) { data = null; }
     if (!data) return;
+    // Earlier versions kept a Mapillary token here; the server supplies it now.
+    if ('street-token' in data || 'mly-token' in data) { delete data['street-token']; delete data['mly-token']; try { localStorage.setItem('rapidtools-gui-form', JSON.stringify(data)); } catch (e) { /* storage unavailable */ } }
     for (const id of PERSISTED) { if (!(id in data)) continue; const el = $(id); if (el.type === 'checkbox') el.checked = !!data[id]; else el.value = data[id]; }
+    if ($('prompt').value.trim() === EARLIER_DEFAULT_PROMPT) $('prompt').value = DEFAULT_PROMPT;
     if (data['model-id']) $('model-id').dataset.want = data['model-id'] === '__custom__' ? (data['model-id-custom'] || '') : data['model-id'];
     if (data.source) { const r = document.querySelector(`input[name=source][value=${data.source}]`); if (r) r.checked = true; }
     if (data.backend && backendSpec(data.backend)) backend = data.backend;
@@ -1815,15 +1799,20 @@ Justification: [2-3 sentences citing visual evidence]`;
   const B = { step: 1, spec: emptySpec(), text: '', timer: null, pendingSeq: null, pendingAction: null, pendingClass: null };
   S.assistSeq = 0;
   function emptySpec() {
-    return { asset: 'building', imagery: 'aerial', objective: '', persona: '', focus: '', marking: '', steps: [], edge_cases: [],
+    return { asset: 'asset', imagery: 'aerial', objective: '', persona: '', focus: '', marking: '', steps: [], edge_cases: [],
       fields: [], rubric_title: '', rubric_field: '', rubric: [], context: '', json_output: false };
   }
   function imageryKind() { return ['aerial', 'basemap', 'drone'].some(k => imagerySel.has(k)) ? 'aerial' : 'street'; }
-  function firstAsset() { return (assetMode === 'street' ? $('street-classes').value : $('assets').value).split(/[,;\n]/)[0].trim() || 'building'; }
+  function firstAsset() { return (assetMode === 'street' ? $('street-classes').value : $('assets').value).split(/[,;\n]/)[0].trim() || 'asset'; }
   function loadSpec() {
-    try { const d = JSON.parse(localStorage.getItem('rapidtools-gui-spec') || 'null'); if (d && d.fields) return d; } catch (e) { /* ignore */ }
+    try {
+      const d = JSON.parse(localStorage.getItem('rapidtools-gui-spec') || 'null');
+      // The untouched starting fields of earlier versions are replaced by the ones below.
+      const earlier = d && d.fields && d.fields.length === 2 && d.fields[0].name === 'Damage Level' && !d.objective && !(d.rubric || []).some(r => r.title || r.description || (r.indicators || []).length);
+      if (d && d.fields && !earlier) return d;
+    } catch (e) { /* ignore */ }
     const sp = emptySpec(); sp.asset = firstAsset(); sp.imagery = imageryKind();
-    sp.fields = [{ name: 'Damage Level', kind: 'category', options: ['None', 'Minor', 'Major', 'Destroyed'], minimum: null, maximum: null, description: '' },
+    sp.fields = [{ name: 'Condition', kind: 'category', options: ['Good', 'Fair', 'Poor', 'Unclear'], minimum: null, maximum: null, description: '' },
       { name: 'Justification', kind: 'text', options: [], minimum: null, maximum: null, description: '2-3 sentences citing visual evidence' }];
     return sp;
   }
@@ -2005,7 +1994,7 @@ Justification: [2-3 sentences citing visual evidence]`;
     let instruction = null;
     if (action === 'repurpose') {
       const wanted = $('assist-text').value.trim();
-      if (!wanted) { toast('Describe the new task in the box above first (e.g. "grade vehicle damage after a wildfire").', 'error'); $('assist-text').focus(); return; }
+      if (!wanted) { toast('Describe the new task in the box above first (e.g. "classify the roof material of each building").', 'error'); $('assist-text').focus(); return; }
       action = 'refine';
       instruction = `Repurpose this entire specification for a different task while keeping its structure, level of detail and output format: ${wanted}. Replace the asset, objective, expert role, output fields, class indicators, steps and edge cases so they fit the new task; drop anything that only applied to the old one.`;
     }
@@ -2015,7 +2004,7 @@ Justification: [2-3 sentences citing visual evidence]`;
     const text = $('assist-text').value.trim();
     const body = Object.assign({ action, spec: specForServer(), prompt_text: promptText || (action === 'import' ? $('prompt').value : B.text), class_value: classValue || '',
       brief: text, instruction: instruction || text, context: { asset: B.spec.asset, imagery: B.spec.imagery, marking: B.spec.marking, json_output: B.spec.json_output } }, t);
-    if (action === 'draft' && !text) { toast('Describe what you want to assess in the box above first.', 'error'); $('assist-text').focus(); return; }
+    if (action === 'draft' && !text) { toast('Describe what you want to find out in the box above first.', 'error'); $('assist-text').focus(); return; }
     if (action === 'refine' && !text && !instruction) { toast('Say what should change first.', 'error'); $('assist-text').focus(); return; }
     try {
       const r = await api('/api/prompt/assist', body);
@@ -2154,10 +2143,10 @@ Justification: [2-3 sentences citing visual evidence]`;
   // sharpens as its own tiles arrive. Requests the view has moved away from
   // are dropped, so the tiles of the current view are not queued behind them.
   const BLANK_IMG = 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=';
-  function tileKey(z, x, y) { const n = Math.pow(2, z); return `${M.provider}/${z}/${((x % n) + n) % n}/${y}`; }
+  function mapTileKey(z, x, y) { const n = Math.pow(2, z); return `${M.provider}/${z}/${((x % n) + n) % n}/${y}`; }
   function cachedTile(z, x, y) {   // a loaded tile or null; never starts a request
     if (y < 0 || y >= Math.pow(2, z)) return null;
-    const key = tileKey(z, x, y), img = M.tiles.get(key);
+    const key = mapTileKey(z, x, y), img = M.tiles.get(key);
     if (!img || !img.ready) return null;
     M.tiles.delete(key); M.tiles.set(key, img);   // most recently used last
     return img;
@@ -2168,7 +2157,7 @@ Justification: [2-3 sentences citing visual evidence]`;
   }
   function tileNeeded(z, x, y) {
     if (y < 0 || y >= Math.pow(2, z)) return false;
-    const old = M.tiles.get(tileKey(z, x, y));
+    const old = M.tiles.get(mapTileKey(z, x, y));
     return !old || (!!old.failed && Date.now() - old.failed > 15000);   // a failed tile is tried again later
   }
   // Ask for tiles, most wanted first. The browser collects only six at a
@@ -2176,12 +2165,12 @@ Justification: [2-3 sentences citing visual evidence]`;
   // side by side; each image request then finds its tile ready or on its way.
   function requestTiles(z, list) {
     const n = Math.pow(2, z), seen = new Set();
-    const need = list.filter(t => { const key = tileKey(z, t[0], t[1]); if (seen.has(key) || !tileNeeded(z, t[0], t[1])) return false; seen.add(key); return true; });
+    const need = list.filter(t => { const key = mapTileKey(z, t[0], t[1]); if (seen.has(key) || !tileNeeded(z, t[0], t[1])) return false; seen.add(key); return true; });
     if (need.length > 1) api('/api/basemap_prefetch', { provider: M.provider, z, tiles: need.map(t => [((t[0] % n) + n) % n, t[1]]) }).catch(() => { /* the tiles are still requested one by one */ });
     for (const t of need) requestTile(z, t[0], t[1]);
   }
   function requestTile(z, x, y) {
-    const key = tileKey(z, x, y);
+    const key = mapTileKey(z, x, y);
     const img = new Image(); img.decoding = 'async';
     img.onload = () => { img.ready = true; M.loading.delete(key); scheduleMap(); };
     img.onerror = () => { img.failed = Date.now(); M.loading.delete(key); };
@@ -2228,13 +2217,13 @@ Justification: [2-3 sentences citing visual evidence]`;
       const img = cachedTile(L, tx, ty);
       if (img) ctx.drawImage(img, px, py, size + 0.6, size + 0.6);
       else { drawStandIn(ctx, L, tx, ty, px, py, size); missing.push([tx, ty, Math.hypot(px + size / 2 - W / 2, py + size / 2 - H / 2)]); }
-      wanted.add(tileKey(L, tx, ty));
+      wanted.add(mapTileKey(L, tx, ty));
     }
     // One ring of tiles beyond the view is kept too, so a pan finds them ready.
     const ring = [];
     for (let ty = y0 - 1; ty <= y1 + 1; ty++) for (let tx = x0 - 1; tx <= x1 + 1; tx++) {
       if (tx >= x0 && tx <= x1 && ty >= y0 && ty <= y1) continue;
-      wanted.add(tileKey(L, tx, ty)); ring.push([tx, ty]);
+      wanted.add(mapTileKey(L, tx, ty)); ring.push([tx, ty]);
     }
     // So are the few much coarser tiles over the same ground: a zoom-out is
     // drawn from them until its own tiles arrive.
@@ -2242,7 +2231,7 @@ Justification: [2-3 sentences citing visual evidence]`;
     for (const up of [2, 4, 6]) {
       if (L - up < 1) break;
       const f = Math.pow(2, up), list = [];
-      for (let ty = Math.floor(y0 / f); ty <= Math.floor(y1 / f); ty++) for (let tx = Math.floor(x0 / f); tx <= Math.floor(x1 / f); tx++) { wanted.add(tileKey(L - up, tx, ty)); list.push([tx, ty]); }
+      for (let ty = Math.floor(y0 / f); ty <= Math.floor(y1 / f); ty++) for (let tx = Math.floor(x0 / f); tx <= Math.floor(x1 / f); tx++) { wanted.add(mapTileKey(L - up, tx, ty)); list.push([tx, ty]); }
       coarser.push([L - up, list]);
     }
     for (const [key, img] of [...M.loading]) if (!wanted.has(key)) dropTile(key, img);
@@ -2306,7 +2295,7 @@ Justification: [2-3 sentences citing visual evidence]`;
     if (lc.key !== key || moved) scheduleLayer(M.drag ? 160 : 90);
   }
   // ---- survey coverage (Mapillary sequences)
-  function seqParams() { return `rapid_only=${M.rapidOnly ? 1 : 0}&token=${encodeURIComponent($('street-token').value || $('mly-token').value || '')}&start_date=${encodeURIComponent($('street-start').value)}&end_date=${encodeURIComponent($('street-end').value)}`; }
+  function seqParams() { return `rapid_only=${M.rapidOnly ? 1 : 0}&start_date=${encodeURIComponent($('street-start').value)}&end_date=${encodeURIComponent($('street-end').value)}`; }
   function seqTile(z, x, y) {
     const key = `${z}/${x}/${y}?${seqParams()}`;
     if (M.seq.has(key)) return M.seq.get(key);
@@ -2559,7 +2548,7 @@ Justification: [2-3 sentences citing visual evidence]`;
     unlock(2); goto(2);
     $('asset-mode').querySelector('[data-mode=street]').click();
     $('street-area').querySelector('[data-area=box]').click();
-    toast('Street discovery will search the selected area. Set the objects and token, then Discover.', 'ok');
+    toast('Street discovery will search the selected area. Set the objects, then Discover.', 'ok');
   });
   // ---- toolbar
   $('map-zoom-in').addEventListener('click', () => setZoom(Math.round(M.z) + 1));
@@ -2576,7 +2565,7 @@ Justification: [2-3 sentences citing visual evidence]`;
   $('map-coverage').addEventListener('change', () => { M.coverage = $('map-coverage').checked; scheduleMap(); saveMapView(); });
   $('map-rapid').addEventListener('change', () => { M.rapidOnly = $('map-rapid').checked; resetCoverage(); });
   $('map-style').querySelectorAll('button').forEach(b => b.addEventListener('click', () => { M.style = b.dataset.style; $('map-style').querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b)); scheduleMap(); saveMapView(); }));
-  ['street-start', 'street-end', 'street-token'].forEach(id => $(id).addEventListener('change', () => { M.seq.clear(); scheduleMap(); }));
+  ['street-start', 'street-end'].forEach(id => $(id).addEventListener('change', () => { M.seq.clear(); scheduleMap(); }));
   // ---- address search
   async function searchPlace() {
     const q = $('geo-q').value.trim(); if (!q) return;

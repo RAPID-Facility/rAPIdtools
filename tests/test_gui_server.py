@@ -1127,9 +1127,9 @@ def test_state_exposes_new_options_and_prompt_library(gui, monkeypatch, tmp_path
         'text': 'Street prompt',
     }
     client.json('POST', '/api/prompt/sample', {'name': 'nope'}, expect=400)
-    prompt_file.write_text('MLY|token\n')
-    assert client.json('POST', '/api/mapillary_token', {}) == {'token': 'MLY|token'}
-    assert calls == ['street_chs_prompts', 'mapillary_token']
+    # The page cannot ask for the Mapillary token: the server keeps it.
+    client.json('POST', '/api/mapillary_token', {}, expect=404)
+    assert calls == ['street_chs_prompts']
 
 
 def test_prompt_assemble_and_example(gui):
@@ -1297,7 +1297,7 @@ def test_region_imagery_download(gui, raster_path, tmp_path):
     assert status == 400
 
 
-def test_street_discovery_endpoint_and_run_all(gui, raster_path):
+def test_street_discovery_endpoint_and_run_all(gui, raster_path, monkeypatch):
     client, srv = gui
     workflow = srv.state.workflow
     calls = []
@@ -1324,10 +1324,16 @@ def test_street_discovery_endpoint_and_run_all(gui, raster_path):
 
     client.json('POST', '/api/imagery/local', {'path': str(raster_path)})
     client.wait_idle()
+    # Without a token of the caller's own the RAPID token is downloaded:
+
+    def no_download(self, dataset):
+        raise OSError('offline')
+
+    monkeypatch.setattr(server_module.Api, '_download_text', no_download)
     status, _, raw = client.request(
         'POST', '/api/street/discover', {'classes': 'vehicles'}
     )
-    assert status == 400 and b'Mapillary access token' in raw
+    assert status == 400 and b'RAPID Mapillary token could not be downloaded' in raw
 
     client.json(
         'POST',
@@ -1517,12 +1523,6 @@ def test_infer_validates_street_imagery_options(gui, raster_path):
     client.wait_idle()
     client.json('POST', '/api/detect', {'assets': 'building'})
     client.wait_idle()
-    status, _, raw = client.request(
-        'POST',
-        '/api/infer',
-        {'backend': 'gemma4', 'prompt': 'p', 'imagery': 'mapillary'},
-    )
-    assert status == 400 and b'Mapillary access token is required' in raw
     status, _, raw = client.request(
         'POST',
         '/api/infer',
@@ -2580,3 +2580,82 @@ def test_failed_steps_publish_nothing(gui, raster_path):
     assert state['job']['status'] == 'error' and state['collection'] is None
     with pytest.raises(server_module.ApiError, match='Detect assets or load'):
         srv.api._assets_file()
+
+
+def test_rapid_mapillary_token_is_used_and_kept_private(gui, raster_path, monkeypatch):
+    """Street jobs get the RAPID token from the server, which keeps it to itself."""
+    import rapidtools
+    from rapidtools.gui.workflow import StreetDetectionResult
+
+    client, srv = gui
+    workflow = srv.state.workflow
+    out = srv.state.output_dir
+    downloads = []
+
+    def fake_download(name, output_dir='.'):
+        downloads.append((name, Path(output_dir)))
+        path = Path(output_dir) / 'mapillary_token.txt'
+        path.write_text('MLY|rapid-secret\n')
+        return [path]
+
+    monkeypatch.setattr(rapidtools, 'download_dataset', fake_download)
+    street_calls = []
+
+    def fake_discover(settings):
+        street_calls.append(settings)
+        return StreetDetectionResult(collection=_asset_collection_covering_pixel(10, 4))
+
+    workflow.discover_street = fake_discover
+    client.json('POST', '/api/imagery/local', {'path': str(raster_path)})
+    client.wait_idle()
+
+    client.json('POST', '/api/street/discover', {'classes': 'vehicles'})
+    state = client.wait_idle()
+    assert state['job']['status'] == 'done'
+    assert street_calls[0].access_token == 'MLY|rapid-secret'
+
+    # Imagery that reads Mapillary gets it too; other imagery never asks for it.
+    infer = {'backend': 'gemma4', 'prompt': 'p'}
+    _, secrets = srv.api._inference_step({**infer, 'imagery': 'aerial'})
+    assert secrets == {}
+    _, secrets = srv.api._inference_step({**infer, 'imagery': ['aerial', 'mapillary']})
+    assert secrets == {'mapillary_token': 'MLY|rapid-secret'}
+    # A token of the caller's own still wins.
+    _, secrets = srv.api._inference_step(
+        {**infer, 'imagery': 'mapillary', 'mapillary_token': 'MLY|mine'}
+    )
+    assert secrets == {'mapillary_token': 'MLY|mine'}
+    client.json('POST', '/api/infer', {**infer, 'imagery': 'mapillary_objects'})
+    state = client.wait_idle()
+    assert state['job']['status'] == 'done'
+    assert workflow.analyze_calls[-1].mapillary_token == 'MLY|rapid-secret'
+
+    # Downloaded once, into a folder of its own that is gone afterward.
+    [(name, folder)] = downloads
+    assert name == 'mapillary_token' and folder != out and not folder.exists()
+    # No copy in the output folder, the job files, the state or the log.
+    for path in out.rglob('*'):
+        if path.is_file() and path.suffix in ('.json', '.txt', '.log', '.geojson'):
+            assert 'rapid-secret' not in path.read_text(errors='ignore'), path
+    assert len(list((out / 'jobs').glob('*.json'))) >= 2
+    for route in ('/api/state', '/api/log', '/api/options'):
+        _, _, raw = client.request('GET', route)
+        assert b'rapid-secret' not in raw, route
+
+
+def test_page_script_declares_each_function_once():
+    """
+    Two functions of one name in the page script silently become the later one.
+
+    A map helper named like the image viewer's tile key once gave every image
+    tile the same cache key, so one tile was drawn in every position.
+    """
+    import re
+    from collections import Counter
+
+    page = (Path(server_module.STATIC_DIR) / 'index.html').read_text(encoding='utf-8')
+    declared = Counter(
+        re.findall(r'^  (?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(', page, re.M)
+    )
+    assert len(declared) > 100
+    assert {name for name, count in declared.items() if count > 1} == set()

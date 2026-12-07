@@ -61,17 +61,17 @@ Example:
     >>>
     >>> spec = PromptSpec(
     ...     asset='building',
-    ...     objective='assign a damage level to the primary building',
+    ...     objective='classify the roof material of the building',
     ...     fields=[
-    ...         OutputField('Damage Level', options=['None', 'Minor', 'Major']),
+    ...         OutputField('Roof Material', options=['Tile', 'Shingle', 'Metal']),
     ...         OutputField('Justification', kind='text',
     ...                     description='2-3 sentences citing visual evidence'),
     ...     ],
-    ...     rubric=[RubricEntry('Minor', 'Cosmetic damage',
-    ...                         indicators=['Roof intact', 'Soot staining'])],
+    ...     rubric=[RubricEntry('Tile', 'Clay or concrete tiles',
+    ...                         indicators=['Rows of ridges', 'Red or brown'])],
     ... )
     >>> print(assemble_prompt(spec).splitlines()[0])
-    TASK: Analyze each provided image and assign a damage level to the primary building.
+    TASK: Analyze each provided image and classify the roof material of the building.
 """
 
 from __future__ import annotations
@@ -290,7 +290,7 @@ class PromptSpec:
         'Blocked: [true or false]'
     """
 
-    asset: str = 'building'
+    asset: str = 'asset'
     imagery: str = 'aerial'
     objective: str = ''
     persona: str = ''
@@ -307,7 +307,7 @@ class PromptSpec:
 
     def __post_init__(self) -> None:
         """Normalize strings and coerce nested dicts into dataclasses."""
-        self.asset = ' '.join(str(self.asset or 'building').split()) or 'building'
+        self.asset = ' '.join(str(self.asset or 'asset').split()) or 'asset'
         self.imagery = str(self.imagery or 'aerial').strip().lower()
         if self.imagery not in IMAGERY_KINDS:
             self.imagery = 'aerial'
@@ -424,7 +424,7 @@ class PromptSpec:
                 'indicators below'
             )
         else:
-            steps.append(f'Examine the visible condition of the {self.asset} in detail')
+            steps.append(f'Examine the {self.asset} in detail')
         if primary is not None:
             steps.append(f'Assign the {primary.name} with a brief justification')
         else:
@@ -492,10 +492,7 @@ def assemble_prompt(spec: PromptSpec) -> str:
         'street': 'each provided street-level image',
         'multi-temporal street': 'the provided series of street-level images',
     }[spec.imagery]
-    objective = (
-        spec.objective.rstrip('.')
-        or f'describe the condition of the primary {spec.asset}'
-    )
+    objective = spec.objective.rstrip('.') or f'describe the primary {spec.asset}'
     task_bits.append(f'Analyze {image_word} and {objective}.')
     if spec.focus:
         task_bits.append(_sentence(spec.focus))
@@ -726,13 +723,13 @@ SAMPLE_SPEC = PromptSpec(
 
 # ============================================================== assistant
 _SPEC_SCHEMA = """{
-  "asset": "what is analyzed, e.g. building",
+  "asset": "what is analyzed, e.g. building, vehicle, utility pole, tree",
   "imagery": "aerial | street | multi-temporal street",
   "objective": "what to do, phrased after 'Analyze each provided image and ...'",
   "persona": "expertise the model should adopt",
   "focus": "scope rules, e.g. what to ignore",
   "steps": ["numbered analysis steps"],
-  "edge_cases": ["when to use alternative classes such as No Data"],
+  "edge_cases": ["when to use alternative answers such as Unclear"],
   "fields": [
     {"name": "Field Name", "kind": "category | number | text | boolean",
      "options": ["for category fields"], "minimum": null, "maximum": null,
@@ -749,12 +746,17 @@ _SPEC_SCHEMA = """{
 }"""
 
 _ASSISTANT_ROLE = (
-    'You help engineers write prompts for a vision-language model that grades '
-    'infrastructure assets (buildings, roads, vehicles, poles) in post-disaster '
-    'imagery, one cropped image at a time. Good prompts state the task and the '
-    "expert's role, number the analysis steps, list edge cases, fix an exact "
-    'output format whose fields become GIS attributes, and describe every class '
-    'with concrete visual indicators that are observable in that kind of imagery.'
+    'You help people write prompts for a vision-language model that examines '
+    'physical assets (buildings, roads, vehicles, utility poles, trees and any '
+    'other object that can be mapped) in aerial, drone and street-level imagery, '
+    'one asset at a time. The task can be any question the images can answer: '
+    'classifying a type, material, use or condition, counting or measuring, '
+    'detecting change or damage, or describing what is there. Do not assume a '
+    'kind of asset or a kind of task the request does not name. Good prompts '
+    "state the task and the expert's role, number the analysis steps, list edge "
+    'cases, fix an exact output format whose fields become GIS attributes, and '
+    'describe every class with concrete visual indicators that are observable in '
+    'that kind of imagery.'
 )
 
 
@@ -781,11 +783,11 @@ class PromptAssistant:
         >>>
         >>> assistant = PromptAssistant(load('gemma4'))
         >>> spec = assistant.draft(
-        ...     'Grade roof damage of houses after a hurricane into four levels',
-        ...     context={'asset': 'building', 'imagery': 'aerial'},
+        ...     'Rate the pavement condition of each road segment in four levels',
+        ...     context={'asset': 'road', 'imagery': 'aerial'},
         ... )
         >>> [f.name for f in spec.fields]
-        ['Damage Level', 'Justification']
+        ['Pavement Condition', 'Justification']
     """
 
     def __init__(
@@ -860,7 +862,7 @@ class PromptAssistant:
         """
         if not brief.strip():
             raise ValueError(
-                'Describe what you want to assess before asking for a draft.'
+                'Describe what you want to find out before asking for a draft.'
             )
         context = context or {}
         prompt = (
@@ -926,7 +928,7 @@ class PromptAssistant:
             'bullet points, name ambiguities, classes without observable indicators, '
             'missing edge cases, output-format problems (every field must be '
             'parseable as "Name: value" or JSON) and anything a vision model cannot '
-            'see in a single cropped image. End with one sentence on overall '
+            'see in the images of one asset. End with one sentence on overall '
             'readiness. Plain text only, no JSON.\n\n'
             f'PROMPT:\n{prompt_text.strip()}'
         )

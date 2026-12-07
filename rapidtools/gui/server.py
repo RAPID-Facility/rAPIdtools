@@ -485,6 +485,8 @@ class AppState:
             max_workers=TILE_FETCH_WORKERS, thread_name_prefix='basemap-tile'
         )
         self.mapillary_clients: dict[str, Any] = {}
+        # The RAPID Mapillary token, held in memory only once it is downloaded.
+        self.rapid_mapillary_token: str | None = None
         # Decoded Mapillary coverage tiles (survey sequences), per filter.
         self.sequence_cache: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
         # Low-zoom survey overview, keyed by the RAPID-only flag.
@@ -1525,7 +1527,8 @@ class Api:
 
         Args:
             body (dict[str, Any]): ``classes`` (comma separated, required),
-                ``mapillary_token`` (required), ``start_date``, ``end_date``,
+                ``mapillary_token`` (the RAPID token is used when it is left
+                out), ``start_date``, ``end_date``,
                 ``rapid_only``, ``detection_source``, ``frame_spacing_m``,
                 ``min_observations``, ``cluster_radius_m``,
                 ``camera_height_m`` and ``max_range_m``. The survey area is
@@ -1577,7 +1580,7 @@ class Api:
             secrets,
             'access_token',
             'street_mapillary_token',
-            body.get('mapillary_token'),
+            self._mapillary_token(body.get('mapillary_token')),
         )
         step = {
             'id': 'discover',
@@ -1697,13 +1700,14 @@ class Api:
         except (TypeError, ValueError) as exc:
             raise ApiError(str(exc)) from exc
         _add_secret(params, secrets, 'api_key', 'api_key', body.get('api_key'))
-        _add_secret(
-            params,
-            secrets,
-            'mapillary_token',
-            'mapillary_token',
-            body.get('mapillary_token'),
-        )
+        if any(IMAGERY_SOURCES.get(key, {}).get('needs_token') for key in sources):
+            _add_secret(
+                params,
+                secrets,
+                'mapillary_token',
+                'mapillary_token',
+                self._mapillary_token(body.get('mapillary_token')),
+            )
         inputs: dict[str, Any] = {}
         if raster is not None:
             inputs['raster'] = str(raster)
@@ -1973,11 +1977,48 @@ class Api:
             'truncated': stride > 1,
         }
 
+    def _mapillary_token(self, given: Any = None) -> str:
+        """
+        The Mapillary token to use: ``given``, or the RAPID token when blank.
+
+        The RAPID token is downloaded on first use and kept in memory. It is
+        never sent to the page, written into the output folder or logged.
+
+        Args:
+            given (Any): A token of the caller's own, if any.
+
+        Returns:
+            str: The access token.
+
+        Raises:
+            ApiError: If the RAPID token is needed and cannot be downloaded.
+        """
+        given = str(given or '').strip()
+        if given:
+            return given
+        state = self.state
+        with state.lock:
+            token = state.rapid_mapillary_token
+        if token:
+            return token
+        try:
+            token = self._download_text(MAPILLARY_TOKEN_DATASET)
+        except Exception as exc:  # noqa: BLE001 - surfaced to the browser
+            raise ApiError(
+                f'The RAPID Mapillary token could not be downloaded ({exc}). '
+                'Check the internet connection and try again.'
+            ) from exc
+        if not token:
+            raise ApiError('The RAPID Mapillary token file is empty.')
+        with state.lock:
+            state.rapid_mapillary_token = token
+        return token
+
     def _mapillary_client(self, token: str):
         """A cached MapillaryClient for ``token`` (the RAPID token when empty)."""
         from rapidtools.data_sources import MapillaryClient
 
-        token = (token or '').strip() or self._download_text(MAPILLARY_TOKEN_DATASET)
+        token = self._mapillary_token(token)
         state = self.state
         with state.lock:
             client = state.mapillary_clients.get(token)
@@ -2420,22 +2461,19 @@ class Api:
             'features': features,
         }
 
-    def mapillary_token(self, _body: dict[str, Any]) -> dict[str, Any]:
-        """
-        ``POST /api/mapillary_token``: fetch the token used by the examples.
-
-        Args:
-            _body (dict[str, Any]): Ignored.
-
-        Returns:
-            dict[str, Any]: ``{'token': <Mapillary access token>}``.
-        """
-        return {'token': self._download_text(MAPILLARY_TOKEN_DATASET)}
-
     def _download_text(self, dataset: str) -> str:
-        """Download a registry text file into ``output_dir`` and return it."""
+        """
+        Download a registry text file and return its text.
+
+        The file is kept in ``output_dir``, except for the Mapillary token,
+        which is read from a temporary folder so no copy of it is left there.
+        """
         from rapidtools import download_dataset
 
+        if dataset == MAPILLARY_TOKEN_DATASET:
+            with tempfile.TemporaryDirectory(prefix='rapidtools-') as folder:
+                [path] = download_dataset(dataset, output_dir=folder)
+                return Path(path).read_text(encoding='utf-8').strip()
         self.state.output_dir.mkdir(parents=True, exist_ok=True)
         [path] = download_dataset(dataset, output_dir=self.state.output_dir)
         return Path(path).read_text(encoding='utf-8').strip()
@@ -3324,7 +3362,6 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             '/api/prompt/assemble': api.assemble_prompt,
             '/api/prompt/example': api.prompt_example,
             '/api/prompt/assist': api.prompt_assist,
-            '/api/mapillary_token': api.mapillary_token,
             '/api/notify': api.set_notification,
             '/api/basemap_prefetch': api.prefetch_basemap_tiles,
             '/api/street/routes/rebuild': api.rebuild_routes,

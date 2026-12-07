@@ -87,8 +87,8 @@ def test_spec_from_dict_coerces_and_ignores_unknown_keys():
     assert [r.value for r in spec.rubric] == ['yes']
     assert spec.json_output is True
     assert PromptSpec.from_dict({'imagery': 'drone'}).imagery == 'aerial'
-    assert PromptSpec.from_dict(None).asset == 'building'
-    assert PromptSpec.from_dict({'asset': ''}).asset == 'building'
+    assert PromptSpec.from_dict(None).asset == 'asset'
+    assert PromptSpec.from_dict({'asset': ''}).asset == 'asset'
     with pytest.raises(ValueError, match='JSON object'):
         PromptSpec.from_dict(['x'])  # type: ignore[arg-type]
 
@@ -231,10 +231,10 @@ def test_assemble_json_output_persona_and_context():
 def test_assemble_defaults_when_spec_is_sparse():
     text = assemble_prompt(PromptSpec(persona='an experienced roofer'))
     assert text.startswith(
-        'TASK: Analyze each provided image and describe the condition of the primary '
-        'building. Act as an experienced roofer.'
+        'TASK: Analyze each provided image and describe the primary asset. '
+        'Act as an experienced roofer.'
     )
-    assert 'ANALYSIS STEPS:\n1. Locate the primary building\n2. Examine' in text
+    assert 'ANALYSIS STEPS:\n1. Locate the primary asset\n2. Examine the asset' in text
     assert 'REQUIRED OUTPUT FORMAT' not in text
 
     rubric_only = PromptSpec(

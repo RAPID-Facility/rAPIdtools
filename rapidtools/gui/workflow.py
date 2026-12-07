@@ -178,7 +178,7 @@ IMAGERY_SOURCES: dict[str, dict[str, Any]] = {
     },
     'mapillary': {
         'label': 'RAPID street-level imagery',
-        'description': 'Views of each asset from a Mapillary street survey (token).',
+        'description': 'Views of each asset from a Mapillary street survey.',
         'group': 'rapid',
         'requires': None,
         'needs_token': True,
@@ -202,7 +202,7 @@ IMAGERY_SOURCES: dict[str, dict[str, Any]] = {
     },
     'basemap': {
         'label': 'Satellite imagery',
-        'description': 'Bing or Google satellite crops around each asset; no key.',
+        'description': 'Bing or Google satellite crops around each asset.',
         'group': 'public',
         'requires': None,
         'needs_token': False,
@@ -210,7 +210,7 @@ IMAGERY_SOURCES: dict[str, dict[str, Any]] = {
     },
     'google_streetview': {
         'label': 'Google Street View',
-        'description': 'Nearest official panorama cropped to the asset; no key.',
+        'description': 'Nearest official panorama cropped to the asset.',
         'group': 'public',
         'requires': None,
         'needs_token': False,
@@ -815,7 +815,7 @@ class AssetAnalysisWorkflow:
         >>> inference = wf.analyze(detection.collection, InferenceSettings(
         ...     raster_path='eaton_patch_20250214.tiff',
         ...     output_dir='output',
-        ...     prompt='Describe the damage to the outlined asset.',
+        ...     prompt='Describe the outlined asset.',
         ...     api_key='...',
         ... ))
     """
@@ -854,7 +854,8 @@ class AssetAnalysisWorkflow:
         Mirrors Part 1 of the generalized example notebook. When
         ``settings.detect_in_recon_imagery`` is ``False`` a Bing basemap is
         stitched over the raster extent and used for detection instead (useful
-        when assets are destroyed in the post-disaster imagery).
+        when the assets are hard to recognize in the loaded image, for
+        instance after a disaster).
 
         Returns:
             DetectionResult: The merged collection of every requested asset
