@@ -7,6 +7,8 @@ minor releases may change public APIs.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-07
+
 ### Added
 
 - **Results in other GIS formats, and all at once.** The *Files* card of the
@@ -376,49 +378,6 @@ minor releases may change public APIs.
   frames' votes. Objects then carry `sources` (`'both'`, `'street'` or
   `'aerial'`) and `aerial_offset_m`. `SAM3OrthoFeatureExtractor` records
   the area it scanned in `scanned_area`, and `'driveway'` is a class alias.
-
-### Fixed
-
-- **`frame_spacing_m` did not thin.** The image listing only kept the day
-  a photo was taken, so the frames of a sequence could not be put in order
-  and nearly all of them survived the thinning (5,251 of 5,275 at 3 m on a
-  survey where one frame per 3 m leaves about 2,100). The listing now keeps
-  the capture time (`capture_time_ms`), and `thin_frames` thins by position
-  when times do not tell frames apart. Runs that set `frame_spacing_m` now
-  fetch and fuse far fewer frames than before. For small objects leave it
-  at 0: one frame per 3 m found 35 of the 47 hydrants above.
-- **Photos uploaded twice counted twice.** A second upload of the same
-  photo (same instant, same position, another sequence) voted and counted
-  as a view of its own; 1,073 of 17,397 frames in the Altadena box were
-  such copies. They are now left out before any metadata is fetched.
-- **Out of memory regularizing drone crops.** `BuildingRegularizer` kept
-  the masks of every crop at full resolution until the end; on the 1.9 cm
-  Eaton orthomosaic (432 crops of about 2,900 pixels) that exhausted a
-  32 GB machine. Masks are now kept at no more than 1,024 pixels a side and
-  released as soon as they are traced.
-- **SAM 3 no longer falls back to the CPU without a word.** With
-  `device='auto'` the loader puts the weights wherever there is room; when
-  the GPU was full, or unusable after a driver reset, that was the CPU,
-  where SAM 3 is dozens of times slower and kept every core busy for hours
-  (in the GUI, the building refinement loaded a second copy of SAM 3 next
-  to the scan's and could end up there). The fallback stays, but
-  `SAM3Inference` and `SAM3PointInference` now log a warning that says what
-  happened when a GPU is present and the weights did not land on it, and
-  then use at most half of the CPU cores so the computer stays usable;
-  `device='cpu'` and machines without a GPU run on the CPU as before.
-- **Scans no longer skip failed batches silently.** When SAM 3 failed on a
-  batch of tiles, `SAM3OrthoFeatureExtractor` went on without those tiles.
-  It now warns with the number of failed batches, stops after three failed
-  batches in a row (a GPU that stopped responding fails every batch that
-  follows), and raises when every batch failed instead of reporting that
-  nothing was found.
-- **Gemini answers cut off by the output limit.** A response that spent
-  its whole limit on thinking used to come back as an empty success; it
-  is now a failure that says to raise `max_tokens`, and a partly written
-  answer logs a truncation warning.
-
-### Changed
-
 - **Road centerlines follow curved roads, and intersection corners are
   rounded.** `RoadwayRegularizer` straightened every skeleton edge within
   three quarters of a road width, which turned a curved street into its
@@ -525,6 +484,46 @@ minor releases may change public APIs.
 - `BuildingRegularizer(max_gap_bridge_ft=..., snap_tolerance_ft=...)`:
   both are ignored and warn. Bridging the gaps inside a mask is what merged
   neighboring buildings; `snap_tolerance_ft` was never used.
+
+### Fixed
+
+- **`frame_spacing_m` did not thin.** The image listing only kept the day
+  a photo was taken, so the frames of a sequence could not be put in order
+  and nearly all of them survived the thinning (5,251 of 5,275 at 3 m on a
+  survey where one frame per 3 m leaves about 2,100). The listing now keeps
+  the capture time (`capture_time_ms`), and `thin_frames` thins by position
+  when times do not tell frames apart. Runs that set `frame_spacing_m` now
+  fetch and fuse far fewer frames than before. For small objects leave it
+  at 0: one frame per 3 m found 35 of the 47 hydrants above.
+- **Photos uploaded twice counted twice.** A second upload of the same
+  photo (same instant, same position, another sequence) voted and counted
+  as a view of its own; 1,073 of 17,397 frames in the Altadena box were
+  such copies. They are now left out before any metadata is fetched.
+- **Out of memory regularizing drone crops.** `BuildingRegularizer` kept
+  the masks of every crop at full resolution until the end; on the 1.9 cm
+  Eaton orthomosaic (432 crops of about 2,900 pixels) that exhausted a
+  32 GB machine. Masks are now kept at no more than 1,024 pixels a side and
+  released as soon as they are traced.
+- **SAM 3 no longer falls back to the CPU without a word.** With
+  `device='auto'` the loader puts the weights wherever there is room; when
+  the GPU was full, or unusable after a driver reset, that was the CPU,
+  where SAM 3 is dozens of times slower and kept every core busy for hours
+  (in the GUI, the building refinement loaded a second copy of SAM 3 next
+  to the scan's and could end up there). The fallback stays, but
+  `SAM3Inference` and `SAM3PointInference` now log a warning that says what
+  happened when a GPU is present and the weights did not land on it, and
+  then use at most half of the CPU cores so the computer stays usable;
+  `device='cpu'` and machines without a GPU run on the CPU as before.
+- **Scans no longer skip failed batches silently.** When SAM 3 failed on a
+  batch of tiles, `SAM3OrthoFeatureExtractor` went on without those tiles.
+  It now warns with the number of failed batches, stops after three failed
+  batches in a row (a GPU that stopped responding fails every batch that
+  follows), and raises when every batch failed instead of reporting that
+  nothing was found.
+- **Gemini answers cut off by the output limit.** A response that spent
+  its whole limit on thinking used to come back as an empty success; it
+  is now a failure that says to raise `max_tokens`, and a partly written
+  answer logs a truncation warning.
 
 ## [0.3.0] - 2026-11-25
 
@@ -757,6 +756,7 @@ minor releases may change public APIs.
 - Post-disaster asset detection bug fixed.
 - Generalized asset inference example added.
 
+[0.4.0]: https://github.com/RAPID-Facility/rAPIdtools/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/RAPID-Facility/rAPIdtools/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/RAPID-Facility/rAPIdtools/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/RAPID-Facility/rAPIdtools/releases/tag/v0.1.2

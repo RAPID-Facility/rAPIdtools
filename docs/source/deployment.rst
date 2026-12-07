@@ -121,9 +121,9 @@ without an account.
      - Contents
    * - ``ghcr.io/rapid-facility/rapidtools-gui:latest``
      - CUDA build on the PyTorch 2.15 runtime base (CUDA 13.2); also
-       tagged with the version (``0.3.0``, ``0.3``)
+       tagged with the version (``0.4.0``, ``0.4``)
    * - ``ghcr.io/rapid-facility/rapidtools-gui:latest-cpu``
-     - CPU-only build (``0.3.0-cpu``, ``0.3-cpu``)
+     - CPU-only build (``0.4.0-cpu``, ``0.4-cpu``)
 
 ``RAPIDTOOLS_IMAGE`` in ``deploy/.env`` selects the image. Pin a version
 tag there if you want to decide when the server moves to a new release, and

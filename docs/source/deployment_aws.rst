@@ -499,7 +499,7 @@ Updating to a new version
 - Newest published image, or newest commit of the Git reference when the
   machine builds from source: ``sudo rapidtools-admin update``. Results and
   caches are kept. The loaded image and assets are cleared from memory.
-- A specific release: set *Container image tag* (for example ``0.3.0``) in
+- A specific release: set *Container image tag* (for example ``0.4.0``) in
   the stack. The machine restarts with it.
 - The machine never updates by itself: a stop and start keeps the version
   it has.
