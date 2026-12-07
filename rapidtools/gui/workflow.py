@@ -787,12 +787,19 @@ class StreetDetectionResult:
 
 @dataclass
 class InferenceResult:
-    """Outputs of :meth:`AssetAnalysisWorkflow.analyze`."""
+    """
+    Outputs of :meth:`AssetAnalysisWorkflow.analyze`.
+
+    ``output_attributes`` names the attributes the model's answers were
+    written to, in the order of the prompt's output format, so the first is
+    the leading field of the prompt.
+    """
 
     collection: PhysicalAssetCollection
     geojson_path: Path
     n_input: int
     n_analyzed: int
+    output_attributes: list[str] = field(default_factory=list)
 
 
 class AssetAnalysisWorkflow:
@@ -1148,6 +1155,7 @@ class AssetAnalysisWorkflow:
             geojson_path=geojson_path,
             n_input=len(collection),
             n_analyzed=n_analyzed,
+            output_attributes=list(getattr(analyzer, 'answer_attributes', [])),
         )
 
     def _build_extractor(

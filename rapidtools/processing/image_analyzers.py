@@ -75,6 +75,7 @@ import re
 import threading
 import time
 import warnings
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -683,6 +684,27 @@ class AssetAnalyzer:
         # ``__init__`` always stores a non-empty prefix; the class attribute
         # is Optional only so subclasses may leave it unset.
         return self.ATTRIBUTE_PREFIX or 'vlm'
+
+    @property
+    def answer_attributes(self) -> list[str]:
+        """
+        Attribute names the last run wrote, in the order of the answers.
+
+        They follow the output format of the prompt, so the first one is its
+        leading field. When answers differ in their fields, the most common
+        set is returned. The list is empty before a run and when no asset
+        was answered.
+
+        Example:
+            >>> analyzer(collection)  # prompt asks for "Level" then "Justification"
+            >>> analyzer.answer_attributes
+            ['gemini_level', 'gemini_justification']
+        """
+        layouts = Counter(tuple(answer) for answer in self._answers.values() if answer)
+        if not layouts:
+            return []
+        [(keys, _)] = layouts.most_common(1)
+        return [f'{self.attribute_prefix}_{key}' for key in keys]
 
     @property
     def fallback_model(self) -> BaseInferenceModel | None:

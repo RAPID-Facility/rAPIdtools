@@ -157,9 +157,83 @@ Step 3: results
 ---------------
 
 Hover over an asset to see its attributes, or click it to see the exact
-crops the model looked at. You can color the overlay by any attribute the
-model produced, browse the attribute table and download the GeoJSON
-results.
+crops the model looked at, and browse the attribute table.
+
+When an inference finishes, the assets are colored by its leading result,
+on the image and on the map alike. That is the first field of the prompt's
+output format that reads as a class, such as ``gemini_chs_level`` for the
+aerial CHS prompt. Before that, a detection
+is drawn as outlines, or colored by asset type when it found several kinds.
+*Color by* switches to any other attribute, and a choice you make there is
+kept until the next inference finishes. On the image the menu is in the
+toolbar; on the map it is in the layer panel, next to the switches that
+show the assets and their labels.
+
+The legend lists each class with its color and the number of assets in it.
+The gear in its corner opens the color options.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 76
+
+   * - Option
+     - What it does
+   * - Colors
+     - *Automatic* draws classes that have an order on a green to red
+       scale: numbered classes, and named classes the prompt lists as the
+       options of a field, in that order (``[Good, Fair, Poor]``). Other
+       names get distinct colors. The remaining choices are distinct
+       colors and six ordered scales: green to red, blue to red (the one
+       that stays readable with a color vision deficiency), yellow to red,
+       light to dark blue, purple to yellow and light to dark gray. An
+       answer that places an asset nowhere on the scale, such as
+       ``No Data`` or ``Unclear``, keeps a color off the scale
+   * - Fill
+     - How solid the fill of each asset is, down to an outline only
+   * - Reverse the order
+     - Turns a scale around, or assigns the distinct colors from the other
+       end
+   * - A color box
+     - Click one to give that class a color of your own. *Reset my colors*
+       brings the palette back
+
+A number with more than 12 different values, such as a height, is drawn on
+a continuous scale between its smallest and largest value. The choices are
+remembered by the browser.
+
+Downloading the results
+~~~~~~~~~~~~~~~~~~~~~~~
+
+The *Files* card lists every file a run wrote. The asset files are GeoJSON
+on disk, and *Asset files as* picks the format they are downloaded in.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - Format
+     - Good for
+   * - GeoJSON
+     - Any GIS and the web. The file as it was written
+   * - GeoPackage
+     - QGIS and ArcGIS. One file that keeps full attribute names and long
+       text
+   * - Shapefile
+     - Older GIS software. It comes zipped. Attribute names are cut to 10
+       characters and text to 254, so the model prefix is dropped from the
+       names first (``gemini_chs_level`` becomes ``chs_level``) and a note
+       in the zip lists the full names
+   * - KML
+     - Google Earth and Google Maps, with the attributes in each balloon
+   * - CSV
+     - Excel. A table with the longitude and latitude of a point inside
+       each asset, every attribute, and the outline as WKT text
+
+A file that holds points, lines and polygons together becomes one
+shapefile, or one GeoPackage layer, for each of them. *Download all* packs
+every listed file into one zip archive, with the asset files in the chosen
+format and imagery as it is. Converted copies are kept under ``exports`` in
+the working folder.
 
 Assets are drawn both on the map and on the image. The *Map* / *Image*
 switch in the toolbar moves between the two, and a checkbox shows the
@@ -410,6 +484,12 @@ Other endpoints
   ``{"provider": ..., "z": ..., "tiles": [[x, y], ...]}`` starts downloading
   the tiles of a view, 16 at a time. The map sends it before asking for the
   tiles themselves, because a browser collects only six at once.
+- ``GET /api/download?path=<result file>&format=<format>`` sends one result
+  file; ``format`` is ``geojson``, ``gpkg``, ``shp``, ``kml`` or ``csv`` and
+  applies to asset files. ``GET /api/download_all?format=<format>`` sends
+  every result file in one zip archive.
+  ``rapidtools.gui.exports.export_assets`` does the conversion and can be
+  called from a script.
 - ``POST /api/notify`` with ``{"target": ...}`` arms a notification for the
   running (or next) job. ``GET /api/state`` reports it under ``notify``,
   together with the result of the last delivery.

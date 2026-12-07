@@ -156,8 +156,28 @@
   .legend {
     position: absolute; left: 12px; bottom: 12px; background: rgba(255,255,255,.94); border-radius: 10px; padding: 8px 10px; font-size: 12px; box-shadow: var(--shadow); display: none; max-height: 40%; overflow: auto;
   }
+  .legend { min-width: 150px; max-width: 280px; max-height: 70%; }
+  .legend .head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .legend .head button { border: 0; background: transparent; color: var(--muted); font-size: 14px; line-height: 1; padding: 2px 4px; border-radius: 6px; cursor: pointer; }
+  .legend .head button:hover, .legend .head button.on { background: #e8eefb; color: var(--accent); }
   .legend .li { display: flex; align-items: center; gap: 8px; padding: 2px 0; }
-  .legend .sw { width: 12px; height: 12px; border-radius: 3px; border: 1px solid rgba(0,0,0,.2); }
+  .legend .li .n { margin-left: auto; padding-left: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .legend .sw { flex: none; width: 12px; height: 12px; border-radius: 3px; border: 1px solid rgba(0,0,0,.2); }
+  .legend label.sw { cursor: pointer; position: relative; margin: 0; }
+  .legend label.sw:hover { outline: 2px solid #b9c8ea; }
+  .legend label.sw input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; padding: 0; border: 0; cursor: pointer; }
+  .legend .ramp { height: 12px; border-radius: 3px; border: 1px solid rgba(0,0,0,.2); margin: 5px 0 2px; }
+  .legend .ends { display: flex; justify-content: space-between; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .legend .opts { border-top: 1px solid var(--line); margin-top: 7px; padding-top: 7px; display: grid; gap: 6px; }
+  .legend .opts .o { display: flex; align-items: center; gap: 8px; margin: 0; font-weight: 500; color: var(--ink); }
+  .legend .opts .o > span { flex: none; width: 46px; color: var(--muted); }
+  .legend .opts select { flex: 1; min-width: 0; font-size: 12px; padding: 3px 4px; border: 1px solid #cfd6e1; border-radius: 6px; background: #fff; }
+  .legend .opts input[type=range] { flex: 1; min-width: 0; }
+  .legend .opts .note { color: var(--muted); font-size: 11px; line-height: 1.35; }
+  .legend .opts button { justify-self: start; }
+  .files-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+  .files-bar select { width: auto; padding: 6px 8px; }
+  a.btn { display: inline-block; text-decoration: none; }
   .tile-badge { position: absolute; right: 12px; top: 44px; background: rgba(255,255,255,.94); border-radius: 999px; padding: 3px 10px; font-size: 11px; color: var(--muted); box-shadow: var(--shadow); display: none; }
   .details {
     position: absolute; right: 12px; top: 12px; bottom: 12px; width: min(380px, 42%); background: rgba(255,255,255,.97); border-radius: 12px; box-shadow: var(--shadow); display: none; flex-direction: column; overflow: hidden; z-index: 5;
@@ -218,7 +238,10 @@
   .viewer-toolbar .sep { width: 1px; height: 22px; background: var(--line); margin: 0 2px; }
   #map-canvas { display: none; cursor: grab; }
   .viewer.mapmode #map-canvas { display: block; }
-  .viewer.mapmode #canvas, .viewer.mapmode .empty, .viewer.mapmode #legend { display: none !important; }
+  .viewer.mapmode #canvas, .viewer.mapmode .empty { display: none !important; }
+  .viewer.mapmode #legend { left: 10px; bottom: 46px; max-height: 60%; }
+  /* The map's layer panel shows the number of assets itself. */
+  .viewer.mapmode .viewer-badge { display: none !important; }
   #map-canvas.draw { cursor: crosshair; }
   #map-canvas.panning { cursor: grabbing; }
   .map-ui { display: none; }
@@ -231,6 +254,8 @@
   .map-layers .ml-row { display: flex; align-items: center; gap: 6px; margin: 0; cursor: pointer; }
   .map-layers .ml-row > span:first-child { color: var(--muted); }
   .map-layers .ml-sub { margin-left: 22px; }
+  .map-layers .ml-group { display: flex; flex-direction: column; gap: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+  .map-layers select { font-size: 12px; padding: 2px 4px; max-width: 170px; border: 1px solid #cfd6e1; border-radius: 6px; background: #fff; }
   .map-layers .swatch { display: inline-block; width: 16px; height: 3px; background: #00e5ff; border-radius: 2px; margin: 0 2px; }
   .map-layers #map-legend-who { color: var(--muted); }
   .seg.sm button { padding: 2px 8px; font-size: 12px; }
@@ -687,6 +712,13 @@
       </div>
       <div class="card">
         <h2>Files</h2>
+        <div class="files-bar" id="files-bar" style="display:none">
+          <span class="label" style="margin:0">Asset files as</span>
+          <select class="input" id="export-format" title="The GIS format the asset files are downloaded in"></select>
+          <span class="spacer"></span>
+          <a class="btn sm primary" id="btn-download-all" href="/api/download_all" download>⬇ Download all</a>
+        </div>
+        <div class="hint" id="export-hint" style="margin-bottom:8px"></div>
         <div class="files" id="files"></div>
       </div>
       <div class="footer-nav">
@@ -729,6 +761,11 @@
       <canvas id="map-canvas"></canvas>
       <div class="map-ui map-help" id="map-help">Drag to pan · scroll to zoom · hold Shift and drag (or press Draw area) to choose an area</div>
       <div class="map-ui map-layers" id="map-layers">
+        <div class="ml-group" id="map-assets" style="display:none">
+          <label class="ml-row"><input type="checkbox" id="map-show-assets" checked> Assets <span id="map-assets-count" style="color:var(--muted)"></span></label>
+          <div class="ml-row ml-sub"><span>Color by</span><select id="map-color-by"><option value="">Outline only</option></select></div>
+          <label class="ml-row ml-sub"><input type="checkbox" id="map-show-labels"> Labels</label>
+        </div>
         <label class="ml-row"><input type="checkbox" id="map-coverage" checked> <i class="swatch"></i>Street-level imagery <span id="map-legend-who">(RAPID surveys)</span></label>
         <label class="ml-row ml-sub"><input type="checkbox" id="map-rapid" checked> RAPID surveys only</label>
         <div class="ml-row ml-sub" id="map-db-info" style="color:var(--muted);font-size:11.5px">route database…</div>
@@ -896,7 +933,7 @@
 (() => {
   'use strict';
   const $ = (id) => document.getElementById(id);
-  const DETECTION_KEYS = new Set(['asset_type', 'source_model', 'extraction_scale', 'class', 'label', 'source', 'confidence', 'n_observations', 'n_images', 'localization', 'observations', 'position_rms_m', 'min_range_m', 'sequence_ids', 'first_seen', 'last_seen']);
+  const DETECTION_KEYS = new Set(['asset_type', 'source_model', 'extraction_scale', 'class', 'label', 'source', 'confidence', 'views', 'regularized', 'n_observations', 'n_images', 'localization', 'observations', 'position_rms_m', 'min_range_m', 'sequence_ids', 'first_seen', 'last_seen']);
   const HIDDEN_KEYS = new Set(['image_assets', 'observations']);
   const PALETTE = ['#ff5d5d','#ffb347','#ffe74c','#5ee08a','#4cc9f0','#7b8cff','#d67bff','#ff7ab6','#9ee37d','#f4a261','#8ecae6','#ffafcc'];
   const DEFAULT_PROMPT = `The primary asset is outlined in red. Say what it is and classify its condition.
@@ -1318,7 +1355,7 @@ Justification: [2-3 sentences citing visual evidence]`;
     'sbox-min-lon', 'sbox-min-lat', 'sbox-max-lon', 'sbox-max-lat'];
   function saveForm() {
     try {
-      const data = { backend, assetMode, imagery: [...imagerySel], basemapProvider, regionProvider, streetArea, startMode, source: document.querySelector('input[name=source]:checked').value };
+      const data = { backend, assetMode, imagery: [...imagerySel], basemapProvider, exportFormat, regionProvider, streetArea, startMode, source: document.querySelector('input[name=source]:checked').value };
       for (const id of PERSISTED) { const el = $(id); data[id] = el.type === 'checkbox' ? el.checked : el.value; }
       localStorage.setItem('rapidtools-gui-form', JSON.stringify(data));
     } catch (e) { /* storage unavailable */ }
@@ -1337,6 +1374,7 @@ Justification: [2-3 sentences citing visual evidence]`;
     const saved = (Array.isArray(data.imagery) ? data.imagery : [data.imagery]).map(k => k === 'mapillary_objects' ? 'mapillary' : k).filter(k => imagerySpec(k));
     if (saved.length) imagerySel = new Set(saved);
     if (data.basemapProvider === 'bing' || data.basemapProvider === 'google') basemapProvider = data.basemapProvider;
+    if (typeof data.exportFormat === 'string') exportFormat = data.exportFormat;
     if (data.regionProvider) { const b = $('region-provider').querySelector(`[data-provider=${data.regionProvider}]`); if (b) b.click(); }
     if (data.assetMode) { const b = $('asset-mode').querySelector(`[data-mode=${data.assetMode}]`); if (b) b.click(); }
     if (data.streetArea) { const b = $('street-area').querySelector(`[data-area=${data.streetArea}]`); if (b) b.click(); }
@@ -1360,7 +1398,7 @@ Justification: [2-3 sentences citing visual evidence]`;
       $('b-sample').innerHTML = $('sample-prompt').innerHTML;
       $('street-class-list').innerHTML = (st.options.street_classes || []).map(c => `<option value="${esc(c)}">`).join('');
       buildBackendCards(); buildImageryCards(); buildAssistBackends();
-      restoreForm();
+      restoreForm(); buildExportFormats();
       if (st.options.shared) $('shared-note').style.display = '';
       if (st.options.data_root) $('output-dir-hint').textContent += ` Imagery and asset files can be opened from ${st.options.data_root} only.`;
       setBackend(backend);
@@ -1408,6 +1446,11 @@ Justification: [2-3 sentences citing visual evidence]`;
     if (active && (S.previewVersions[S.previewKey] !== active.version || S.imageKey !== S.previewKey)) loadImage(S.previewKey, active);
     if (!raster) { S.image = null; $('empty').style.display = ''; draw(); }
 
+    // A finished inference takes the legend to its leading output, even
+    // when another attribute had been picked by hand before.
+    const ov = st.collection ? st.collection.output_version : 0;
+    if (ov !== S.outputVersion) { if (S.outputVersion !== undefined && ov) S.colorByUser = false; S.outputVersion = ov; }
+
     // overlay (refreshed on every collection change, and every few seconds
     // while a job runs so inference results appear progressively)
     const cv = st.collection ? st.collection.version : 0;
@@ -1416,7 +1459,7 @@ Justification: [2-3 sentences citing visual evidence]`;
     if (!st.collection && S.overlay) { S.overlay = null; S.overlayVersion = cv; updateColorMenu(); draw(); }
     if (!st.collection) S.overlayVersion = cv;
     if (st.collection && (cv !== M.featVersion || (live && Date.now() - (M.featAt || 0) > 4000))) refreshGeoOverlay(cv);
-    if (!st.collection && M.features) { M.features = null; M.featVersion = 0; scheduleMap(); }
+    if (!st.collection && M.features) { M.features = null; M.featVersion = 0; updateColorMenu(); scheduleMap(); }
 
     updateRunButtons();
     if (S.step === 3 && st.collection && prev && prev.collection && prev.collection.version !== cv) refreshTable();
@@ -1463,10 +1506,33 @@ Justification: [2-3 sentences citing visual evidence]`;
     if (!analyzed && st.collection.source.startsWith('loaded')) analyzed = r.rows.filter(row => Object.keys(row.attributes).some(k => !DETECTION_KEYS.has(k))).length;
     $('tile-analyzed').textContent = r.total > r.rows.length ? `${analyzed}+` : analyzed;
   }
+  // Asset files are GeoJSON on disk; the server converts them on download.
+  let exportFormat = 'geojson';
+  function exportSpec() { const all = (S.state && S.state.options.export_formats) || {}; return all[exportFormat] || all.geojson || { label: 'GeoJSON', suffix: '.geojson', description: '' }; }
+  function buildExportFormats() {
+    const all = S.state.options.export_formats || {};
+    if (!all[exportFormat]) exportFormat = 'geojson';
+    $('export-format').innerHTML = Object.entries(all).map(([k, sp]) => `<option value="${k}">${esc(sp.label)}</option>`).join('');
+    $('export-format').value = exportFormat;
+  }
+  $('export-format').addEventListener('change', () => { exportFormat = $('export-format').value; saveForm(); if (S.state) renderFiles(S.state.results); });
   function renderFiles(results) {
-    const box = $('files');
-    const html = results.map(r => `<a href="/api/download?path=${encodeURIComponent(r.path)}" download><span>${esc(r.label)}</span><small>${esc(r.name)}</small></a>`).join('');
+    const box = $('files'), spec = exportSpec();
+    const isAssets = (r) => /\.geojson$/i.test(r.name);
+    let total = 0;
+    const html = results.map(r => {
+      const converted = isAssets(r) && exportFormat !== 'geojson';
+      const name = converted ? r.name.replace(/\.geojson$/i, exportFormat === 'shp' ? '_shapefile.zip' : spec.suffix) : r.name;
+      if (r.size) total += r.size;
+      const size = r.size != null && !converted ? ` · ${fmtBytes(r.size)}` : '';
+      return `<a href="/api/download?path=${encodeURIComponent(r.path)}${isAssets(r) ? '&format=' + exportFormat : ''}" download><span>${esc(r.label)}</span><small>${esc(name)}${size}</small></a>`;
+    }).join('');
     if (box.dataset.html !== html) { box.innerHTML = html || '<div class="hint">No files yet.</div>'; box.dataset.html = html; }
+    $('files-bar').style.display = results.length ? '' : 'none';
+    $('export-hint').textContent = results.some(isAssets) ? spec.description : '';
+    $('btn-download-all').href = `/api/download_all?format=${exportFormat}`;
+    $('btn-download-all').textContent = `⬇ Download all (${results.length} file${results.length === 1 ? '' : 's'}${total ? ', ' + fmtBytes(total) : ''})`;
+    $('btn-download-all').title = exportFormat === 'geojson' ? 'Every file below in one zip archive' : `Every file below in one zip archive, asset files as ${spec.label}`;
   }
   const esc = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
@@ -1480,6 +1546,7 @@ Justification: [2-3 sentences citing visual evidence]`;
     document.querySelector('.viewer-wrap').classList.toggle('mapmode', mapmode);
     $('viewer').classList.toggle('mapmode', mapmode);
     M.open = mapmode;
+    if (changed) { catCache = { key: null, model: null }; updateColorMenu(); }
     if (mapmode) scheduleMap(); else if (changed) resize();
     if (changed) poll();
   }
@@ -1569,36 +1636,70 @@ Justification: [2-3 sentences citing visual evidence]`;
     try {
       const data = await api(`/api/overlay?preview=${S.previewKey}`);
       S.overlay = data; S.overlayVersion = data.collection_version; S.overlayPreviewVersion = active.version + ':' + S.previewKey; S.lastOverlayAt = Date.now();
-      catCache = { key: null, version: null, map: null };
+      catCache = { key: null, model: null };
       updateColorMenu(); draw();
     } catch (e) { toast('Could not load overlay: ' + e.message, 'error'); }
   }
+  // The assets of the view on screen. The image draws them from pixel
+  // coordinates and the map from longitude and latitude; both are colored
+  // by the same attribute with the same legend.
+  function onMap() { return S.previewKey === 'map'; }
+  function colorFeatures() { return onMap() ? (M.features || []) : (S.overlay ? S.overlay.features : []); }
+  function colorKeys() {
+    if (!onMap()) return S.overlay ? S.overlay.attribute_keys : [];
+    const keys = new Set();
+    for (const f of M.features || []) for (const k in f.attributes) if (!HIDDEN_KEYS.has(k)) keys.add(k);
+    return [...keys];
+  }
+  function redrawAssets() { S.styleRev = (S.styleRev || 0) + 1; if (onMap()) scheduleMap(); else draw(); }
   function updateColorMenu() {
-    const sel = $('color-by');
-    const keys = S.overlay ? S.overlay.attribute_keys : [];
-    const wanted = S.colorBy && keys.includes(S.colorBy) ? S.colorBy : pickDefaultColorKey(keys);
-    sel.innerHTML = '<option value="">Outline only</option>' + keys.map(k => `<option value="${esc(k)}">${esc(k)}</option>`).join('');
-    sel.value = wanted; S.colorBy = wanted;
+    const keys = colorKeys();
+    // A choice the user made is kept while it exists; otherwise the default
+    // is worked out again, so it moves to the inference results once they arrive.
+    const wanted = S.colorByUser && (S.colorBy === '' || keys.includes(S.colorBy)) ? S.colorBy : pickDefaultColorKey(keys);
+    const options = '<option value="">Outline only</option>' + keys.map(k => `<option value="${esc(k)}">${esc(k)}</option>`).join('');
+    for (const id of ['color-by', 'map-color-by']) { const sel = $(id); if (sel.dataset.options !== options) { sel.innerHTML = options; sel.dataset.options = options; } sel.value = wanted; }
+    S.colorBy = wanted;
     const badge = $('viewer-badge');
     if (S.overlay && S.overlay.count) { badge.style.display = ''; badge.textContent = `${S.overlay.count} assets`; } else badge.style.display = 'none';
+    const onMapCount = M.features ? M.features.length : 0;
+    $('map-assets').style.display = onMapCount ? '' : 'none';
+    $('map-assets-count').textContent = onMapCount ? `(${onMapCount.toLocaleString()})` : '';
   }
+  const CLASS_WORDS = /level|class|damage|status|category|label|grade|condition|state|type|rating|score|material/i;
   function pickDefaultColorKey(keys) {
-    // Prefer a categorical inferred attribute (2-20 distinct values) whose name
-    // sounds like a classification; fall back to asset_type when mixed.
-    if (!S.overlay) return '';
-    const distinct = (k) => new Set(S.overlay.features.map(f => f.attributes[k]).filter(v => v !== undefined && v !== null && v !== '')).size;
+    const feats = colorFeatures();
+    if (!feats.length) return '';
+    const stats = (k) => {
+      const vals = feats.map(f => f.attributes[k]).filter(v => v !== undefined && v !== null && v !== '').map(String);
+      return { n: vals.length, distinct: new Set(vals).size, length: vals.reduce((a, v) => a + v.length, 0) / (vals.length || 1) };
+    };
+    // 1. What the last inference wrote, in the order of the prompt's output
+    //    format: the first field that reads as a class (few values, short
+    //    text), preferring one named like a classification.
+    const written = ((S.state && S.state.collection && S.state.collection.output_attributes) || []).filter(k => {
+      if (!keys.includes(k)) return false;
+      const st = stats(k); return st.n > 0 && st.distinct <= 20 && st.length <= 40;
+    });
+    if (written.length) return written.find(k => CLASS_WORDS.test(k)) || written[0];
+    // 2. Otherwise a categorical attribute (2-20 distinct values) whose name
+    //    sounds like a classification, and not one that detection wrote.
     const score = (k) => {
-      const n = distinct(k);
-      if (n < 2 || n > 20) return -1;
-      return (/level|class|damage|status|category|label|grade|condition|state|type/i.test(k) ? 10 : 0) + (DETECTION_KEYS.has(k) ? -5 : 0);
+      const st = stats(k);
+      if (st.distinct < 2 || st.distinct > 20 || st.length > 40) return -1;
+      return (CLASS_WORDS.test(k) ? 10 : 0) + (DETECTION_KEYS.has(k) ? -5 : 0);
     };
     let best = '', bestScore = -1;
     for (const k of keys) { const sc = score(k); if (sc > bestScore) { best = k; bestScore = sc; } }
     return bestScore >= 0 ? best : '';
   }
-  $('color-by').addEventListener('change', () => { S.colorBy = $('color-by').value; draw(); });
-  $('show-overlay').addEventListener('change', draw);
-  $('show-labels').addEventListener('change', draw);
+  for (const id of ['color-by', 'map-color-by']) $(id).addEventListener('change', () => {
+    S.colorBy = $(id).value; S.colorByUser = true; $('color-by').value = S.colorBy; $('map-color-by').value = S.colorBy; redrawAssets();
+  });
+  for (const [a, b] of [['show-overlay', 'map-show-assets'], ['show-labels', 'map-show-labels']]) {
+    $(a).addEventListener('change', () => { $(b).checked = $(a).checked; redrawAssets(); });
+    $(b).addEventListener('change', () => { $(a).checked = $(b).checked; redrawAssets(); });
+  }
   $('btn-fit').addEventListener('click', () => { fit(); draw(); });
 
   function resize() {
@@ -1612,30 +1713,162 @@ Justification: [2-3 sentences citing visual evidence]`;
     const W = canvas.width, H = canvas.height, s = Math.min(W / S.image.width, H / S.image.height) * 0.96;
     S.view = { scale: s, ox: (W - S.image.width * s) / 2, oy: (H - S.image.height * s) / 2 };
   }
+  // ---- colors of the overlay
+  // Distinct colors are assigned in this fixed order; past eight classes the
+  // same hues come back in a lighter tone.
+  const DISTINCT = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647',
+    '#84b9f3', '#f9aa83', '#66d4bf', '#f7ca66', '#f5b2cd', '#66b974', '#a694ee', '#f49091'];
+  // Ordered palettes run from the first stop to the last.
+  const RAMPS = {
+    traffic: ['#0aac23', '#fbb315', '#f18a59', '#dc3c3d'],
+    diverging: ['#1b64be', '#84b9f3', '#efefef', '#f29a9a', '#c9302f'],
+    heat: ['#ffffb2', '#fecc5c', '#fd8d3c', '#f03b20', '#bd0026'],
+    blue: ['#cce3fd', '#84b9f3', '#338ced', '#1b64be', '#0e3d7e'],
+    viridis: ['#440154', '#3b528b', '#21918c', '#5ec962', '#fde725'],
+    gray: ['#f2f2f2', '#bdbdbd', '#8a8a8a', '#555555', '#1f1f1f'],
+  };
+  // Classes that are not part of an ordered scale (such as "No Data") beside one.
+  const OFF_SCALE = ['#6a4ce2', '#257de0', '#ee7fac', '#00b894', '#f2a600'];
+  // "Automatic" is green to red for numbers and distinct colors for names.
+  // Blue to red is the scale that stays readable with a color vision deficiency.
+  const AUTO_SCALE = 'traffic';
+  const PALETTES = [['auto', 'Automatic'], ['distinct', 'Distinct colors'], ['traffic', 'Green to red'], ['diverging', 'Blue to red'], ['heat', 'Yellow to red'], ['blue', 'Light to dark blue'], ['viridis', 'Purple to yellow'], ['gray', 'Light to dark gray']];
+  const NO_VALUE = '#9aa4b2';
+  const C = { palette: 'auto', reverse: false, alpha: 0.35, custom: {}, open: false };
+  try { Object.assign(C, JSON.parse(localStorage.getItem('rapidtools-gui-colors') || '{}')); } catch (e) { /* ignore */ }
+  if (!PALETTES.some(([k]) => k === C.palette)) C.palette = 'auto';
+  if (!C.custom || typeof C.custom !== 'object') C.custom = {};
+  function saveColors() { try { localStorage.setItem('rapidtools-gui-colors', JSON.stringify(C)); } catch (e) { /* ignore */ } }
+  function rampColor(name, t) {
+    const stops = RAMPS[name] || RAMPS[AUTO_SCALE];
+    const x = Math.min(1, Math.max(0, C.reverse ? 1 - t : t)) * (stops.length - 1), i = Math.min(stops.length - 2, Math.floor(x)), f = x - i;
+    const a = parseInt(stops[i].slice(1), 16), b = parseInt(stops[i + 1].slice(1), 16);
+    const mix = (shift) => Math.round((a >> shift & 255) + ((b >> shift & 255) - (a >> shift & 255)) * f);
+    return '#' + ((1 << 24) | (mix(16) << 16) | (mix(8) << 8) | mix(0)).toString(16).slice(1);
+  }
+  const isNumber = (v) => String(v).trim() !== '' && isFinite(Number(v));
+  // The order the prompt lists the options of a field in, e.g.
+  // "Level: [None, Minor, Major]", so text classes follow it on a scale.
+  function promptOrder(values) {
+    const lower = values.map(v => v.toLowerCase());
+    let best = null, bestHits = 1;
+    for (const m of $('prompt').value.matchAll(/\[([^\[\]\n]{3,400})\]/g)) {
+      const opts = m[1].split(',').map(o => o.trim().replace(/^["']|["']$/g, '').toLowerCase());
+      const hits = lower.filter(v => opts.includes(v)).length;
+      if (hits > bestHits) { best = opts; bestHits = hits; }
+    }
+    if (!best) return { order: [...values].sort(), ordered: false };
+    const rank = (v) => { const i = best.indexOf(v.toLowerCase()); return i < 0 ? best.length : i; };
+    return { order: [...values].sort((x, y) => rank(x) - rank(y) || x.localeCompare(y)), ordered: true };
+  }
+  // Answers that say nothing about where an asset stands stay off a scale.
+  const OFF_SCALE_WORDS = /^\s*(unclear|unknown|uncertain|undetermined|indeterminate|no data|not visible|not applicable|not sure|cannot|n\/?a\s*$|other\s*$)/i;
+  const onScale = (v) => !OFF_SCALE_WORDS.test(v);
+  // How the chosen attribute is colored: a color per class, and for a number
+  // with many values a continuous scale.
+  let catCache = { key: null, model: null };
+  function colorModel() {
+    const cacheKey = (onMap() ? 'map|' : 'image|') + S.colorBy;
+    if (catCache.key === cacheKey && catCache.model) return catCache.model;
+    const counts = new Map(); let missing = 0;
+    for (const f of colorFeatures()) {
+      const v = f.attributes[S.colorBy];
+      if (v === undefined || v === null || v === '') { missing++; continue; }
+      counts.set(String(v), (counts.get(String(v)) || 0) + 1);
+    }
+    const values = [...counts.keys()];
+    const numbers = values.filter(isNumber).sort((x, y) => Number(x) - Number(y));
+    const named = promptOrder(values.filter(v => !isNumber(v))), words = named.order;
+    const range = numbers.length > 12 ? { min: Number(numbers[0]), max: Number(numbers[numbers.length - 1]) } : null;
+    let palette = C.palette;
+    // Automatic: a scale for numbers, and for names the prompt lists in an
+    // order (such as Good, Fair, Poor); distinct colors for other names.
+    const numbered = numbers.length >= 2 && numbers.length >= words.length;
+    const listed = !numbers.length && named.ordered && words.filter(onScale).length >= 2;
+    if (palette === 'auto') palette = numbered || listed ? AUTO_SCALE : 'distinct';
+    if (range && palette === 'distinct') palette = AUTO_SCALE;
+    const custom = C.custom[S.colorBy] || {};
+    const map = new Map();
+    if (palette === 'distinct') {
+      const ordered = [...numbers, ...words]; if (C.reverse) ordered.reverse();
+      ordered.forEach((v, i) => map.set(v, DISTINCT[i % DISTINCT.length]));
+    } else {
+      // The scale covers the numbers; text beside numbers is off the scale.
+      const scale = numbers.length ? numbers : words.filter(onScale), rest = numbers.length ? words : words.filter(v => !onScale(v));
+      if (!range) scale.forEach((v, i) => map.set(v, rampColor(palette, scale.length > 1 ? i / (scale.length - 1) : 0.5)));
+      rest.forEach((v, i) => map.set(v, OFF_SCALE[i % OFF_SCALE.length]));
+    }
+    for (const [v, c] of Object.entries(custom)) if (map.has(v)) map.set(v, c);
+    const order = [...(range ? [] : numbers), ...words].filter(v => map.has(v));
+    const model = { palette, range, map, order, counts, missing, numbers: numbers.length };
+    model.sig = JSON.stringify([cacheKey, palette, C.reverse, range, order.map(v => [v, map.get(v), counts.get(v)]), missing, numbers.length]);
+    catCache = { key: cacheKey, model };
+    return model;
+  }
   function colorFor(f) {
     if (!S.colorBy) return null;
     const v = f.attributes[S.colorBy];
-    if (v === undefined || v === null || v === '') return '#9aa4b2';
-    const cats = colorCategories();
-    return cats.get(String(v));
+    if (v === undefined || v === null || v === '') return NO_VALUE;
+    const model = colorModel();
+    if (model.range && isNumber(v)) return rampColor(model.palette, (Number(v) - model.range.min) / ((model.range.max - model.range.min) || 1));
+    return model.map.get(String(v)) || NO_VALUE;
   }
-  let catCache = { key: null, version: null, map: null };
-  function colorCategories() {
-    if (catCache.key === S.colorBy && catCache.version === S.overlayVersion && catCache.map) return catCache.map;
-    const values = [];
-    for (const f of S.overlay.features) { const v = f.attributes[S.colorBy]; if (v !== undefined && v !== null && v !== '' && !values.includes(String(v))) values.push(String(v)); }
-    const numeric = values.length && values.every(v => !isNaN(parseFloat(v)));
-    values.sort(numeric ? (a, b) => parseFloat(a) - parseFloat(b) : undefined);
-    const map = new Map(values.map((v, i) => [v, PALETTE[i % PALETTE.length]]));
-    catCache = { key: S.colorBy, version: S.overlayVersion, map };
-    return map;
+  // The legend is rebuilt only when what it shows changes, so its controls
+  // keep working while the canvas redraws under the pointer.
+  let legendSig = null;
+  function renderLegend() {
+    const legend = $('legend');
+    const assets = onMap() ? !!(M.features && M.features.length) : !!(S.image && S.overlay);
+    if (!assets || !S.colorBy || !$('show-overlay').checked) { legend.style.display = 'none'; legendSig = null; return; }
+    const model = colorModel(), sig = model.sig + '|' + C.open;
+    legend.style.display = 'block';
+    if (sig === legendSig) return;
+    legendSig = sig;
+    const fmt = (n) => Number.isInteger(n) ? String(n) : n.toFixed(Math.abs(n) < 10 ? 2 : 1);
+    let html = `<div class="head"><b>${esc(S.colorBy)}</b><button id="legend-gear" class="${C.open ? 'on' : ''}" title="Color options: color scheme, fill, order and your own colors">⚙</button></div>`;
+    if (model.range) {
+      const stops = [0, 0.25, 0.5, 0.75, 1].map(t => rampColor(model.palette, t)).join(',');
+      html += `<div class="ramp" style="background:linear-gradient(90deg,${stops})"></div><div class="ends"><span>${fmt(model.range.min)}</span><span>${model.numbers} values</span><span>${fmt(model.range.max)}</span></div>`;
+    }
+    html += model.order.map(v => `<div class="li"><label class="sw" style="background:${model.map.get(v)}" title="Click to change this color"><input type="color" value="${model.map.get(v)}" data-value="${esc(v)}"></label><span>${esc(v)}</span><span class="n">${model.counts.get(v)}</span></div>`).join('');
+    if (model.missing) html += `<div class="li"><span class="sw" style="background:${NO_VALUE}"></span><span>no value</span><span class="n">${model.missing}</span></div>`;
+    if (C.open) {
+      const changed = Object.keys(C.custom[S.colorBy] || {}).length;
+      html += `<div class="opts">
+        <label class="o"><span>Colors</span><select id="legend-palette">${PALETTES.map(([k, label]) => `<option value="${k}"${k === C.palette ? ' selected' : ''}>${label}</option>`).join('')}</select></label>
+        <label class="o"><span>Fill</span><input type="range" id="legend-alpha" min="0" max="0.9" step="0.05" value="${C.alpha}" title="How solid the fill of each asset is"></label>
+        <label class="o"><input type="checkbox" id="legend-reverse"${C.reverse ? ' checked' : ''}> Reverse the order</label>
+        <div class="note">${model.range ? 'A number with many values is drawn on a continuous scale.' : 'Click a color box to give that class a color of your own.'}</div>
+        ${changed ? '<button class="btn sm" id="legend-reset">Reset my colors</button>' : ''}
+      </div>`;
+    }
+    legend.innerHTML = html;
   }
+  function recolor() { catCache = { key: null, model: null }; saveColors(); redrawAssets(); }
+  $('legend').addEventListener('click', (e) => {
+    if (e.target.id === 'legend-gear') { C.open = !C.open; saveColors(); renderLegend(); }
+    else if (e.target.id === 'legend-reset') { delete C.custom[S.colorBy]; recolor(); }
+  });
+  $('legend').addEventListener('change', (e) => {
+    if (e.target.id === 'legend-palette') { C.palette = e.target.value; recolor(); }
+    else if (e.target.id === 'legend-reverse') { C.reverse = e.target.checked; recolor(); }
+  });
+  $('legend').addEventListener('input', (e) => {
+    if (e.target.id === 'legend-alpha') { C.alpha = Number(e.target.value); saveColors(); redrawAssets(); }
+    else if (e.target.type === 'color') {
+      // Recolor without rebuilding the legend: that would close the picker.
+      (C.custom[S.colorBy] = C.custom[S.colorBy] || {})[e.target.dataset.value] = e.target.value;
+      e.target.parentElement.style.background = e.target.value;
+      catCache = { key: null, model: null }; saveColors();
+      legendSig = colorModel().sig + '|' + C.open;
+      redrawAssets();
+    }
+  });
   function draw() {
     const W = canvas.width, H = canvas.height;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = '#0f141b'; ctx.fillRect(0, 0, W, H);
-    const legend = $('legend');
-    if (!S.image) { legend.style.display = 'none'; return; }
+    if (!S.image) { renderLegend(); return; }
     const { scale, ox, oy } = S.view;
     ctx.imageSmoothingEnabled = scale < 2;
     ctx.drawImage(S.image, ox, oy, S.image.width * scale, S.image.height * scale);
@@ -1659,7 +1892,7 @@ Justification: [2-3 sentences citing visual evidence]`;
             ring.forEach((p, i) => { const x = ox + p[0] * scale, y = oy + p[1] * scale; i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
             if (f.kind === 'polygon') ctx.closePath();
           }
-          if (fill && f.kind !== 'line') { ctx.fillStyle = hexToRgba(fill, hovered ? 0.55 : 0.35); ctx.fill(); }
+          if (fill && f.kind !== 'line') { ctx.fillStyle = hexToRgba(fill, Math.min(1, C.alpha + (hovered ? 0.2 : 0))); ctx.fill(); }
           ctx.stroke();
         }
         if (showLabels && S.colorBy) {
@@ -1673,13 +1906,8 @@ Justification: [2-3 sentences citing visual evidence]`;
           }
         }
       }
-      // legend
-      if (S.colorBy) {
-        const cats = colorCategories();
-        legend.style.display = 'block';
-        legend.innerHTML = `<b>${esc(S.colorBy)}</b>` + [...cats.entries()].map(([v, c]) => `<div class="li"><span class="sw" style="background:${c}"></span>${esc(v)}</div>`).join('') + '<div class="li"><span class="sw" style="background:#9aa4b2"></span>no value</div>';
-      } else legend.style.display = 'none';
-    } else legend.style.display = 'none';
+    }
+    renderLegend();
   }
   function hexToRgba(hex, a) { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16 & 255},${n >> 8 & 255},${n & 255},${a})`; }
   function centroid(ring) { let x = 0, y = 0; for (const p of ring) { x += p[0]; y += p[1]; } return [x / ring.length, y / ring.length]; }
@@ -2200,7 +2428,7 @@ Justification: [2-3 sentences citing visual evidence]`;
       if (hit) return;
     }
   }
-  function scheduleMap() { if (!M.open || M.raf) return; M.raf = requestAnimationFrame(() => { M.raf = 0; drawMap(); }); }
+  function scheduleMap() { if (!M.open || M.raf) return; M.raf = requestAnimationFrame(() => { M.raf = 0; drawMap(); renderLegend(); }); }
   function drawMap() {
     if (!M.open) return;
     const [W, H] = mapSize(); const dpr = window.devicePixelRatio || 1;
@@ -2270,7 +2498,7 @@ Justification: [2-3 sentences citing visual evidence]`;
   // into an offscreen canvas once per view and only translated (or scaled)
   // while the user pans, zooms or hovers; a fresh render follows when the view
   // settles or new data arrives.
-  function layerKey() { return [M.coverage, M.rapidOnly, M.style, seqParams(), M.featVersion, M.seqGen, M.features ? M.features.length : 0].join('|'); }
+  function layerKey() { return [M.coverage, M.rapidOnly, M.style, seqParams(), M.featVersion, M.featAt, M.seqGen, M.features ? M.features.length : 0, S.colorBy, S.styleRev || 0].join('|'); }
   function scheduleLayer(delay) {
     clearTimeout(M.layerTimer);
     M.layerTimer = setTimeout(() => { M.layerTimer = null; renderLayer(); scheduleMap(); }, delay === undefined ? 90 : delay);
@@ -2473,6 +2701,7 @@ Justification: [2-3 sentences citing visual evidence]`;
     try {
       const d = await api('/api/geo_overlay');
       const first = !M.features; M.features = d.features;
+      if (onMap()) { catCache = { key: null, model: null }; updateColorMenu(); }
       if (first && d.features.length && !(S.state && S.state.raster)) {
         const b = [Infinity, Infinity, -Infinity, -Infinity];
         for (const f of d.features) { b[0] = Math.min(b[0], f.bbox[0]); b[1] = Math.min(b[1], f.bbox[1]); b[2] = Math.max(b[2], f.bbox[2]); b[3] = Math.max(b[3], f.bbox[3]); }
@@ -2482,14 +2711,29 @@ Justification: [2-3 sentences citing visual evidence]`;
     } catch (e) { /* the raster overlay reports errors */ }
   }
   function drawFeatures(ctx, W, H) {
-    const feats = M.features; if (!feats || !feats.length) return;
-    ctx.save(); ctx.lineWidth = 2;
+    const feats = M.features; if (!feats || !feats.length || !$('show-overlay').checked) return;
+    const labels = $('show-labels').checked && S.colorBy ? [] : null;
+    ctx.save(); ctx.lineWidth = 2; ctx.lineJoin = 'round';
     for (const f of feats) {
-      if (f.kind === 'point') { const [px, py] = geoToPx(f.coords[0], f.coords[1]); if (px < -10 || py < -10 || px > W + 10 || py > H + 10) continue; ctx.beginPath(); ctx.arc(px, py, 5, 0, Math.PI * 2); ctx.fillStyle = '#2f6fed'; ctx.fill(); ctx.strokeStyle = '#fff'; ctx.stroke(); continue; }
+      // Without an attribute to color by, the assets keep the map's own blue.
+      const color = colorFor(f) || '#2f6fed', value = f.attributes[S.colorBy];
+      const labeled = labels && value !== undefined && value !== null && value !== '';
+      if (f.kind === 'point') {
+        const [px, py] = geoToPx(f.coords[0], f.coords[1]); if (px < -10 || py < -10 || px > W + 10 || py > H + 10) continue;
+        ctx.beginPath(); ctx.arc(px, py, 5, 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill(); ctx.strokeStyle = '#fff'; ctx.stroke();
+        if (labeled) labels.push([px, py - 14, String(value)]);
+        continue;
+      }
       const [bx0, by0] = geoToPx(f.bbox[0], f.bbox[3]), [bx1, by1] = geoToPx(f.bbox[2], f.bbox[1]);
       if (bx1 < 0 || by1 < 0 || bx0 > W || by0 > H) continue;
-      ctx.strokeStyle = '#2f6fed'; ctx.fillStyle = 'rgba(47,111,237,.18)';
+      ctx.strokeStyle = color; ctx.fillStyle = hexToRgba(color, S.colorBy ? C.alpha : 0.18);
       for (const ring of f.coords) { ctx.beginPath(); ring.forEach((c, i) => { const [px, py] = geoToPx(c[0], c[1]); if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py); }); if (f.kind === 'polygon') { ctx.closePath(); ctx.fill(); } ctx.stroke(); }
+      if (labeled) labels.push([(bx0 + bx1) / 2, (by0 + by1) / 2, String(value)]);
+    }
+    // Labels go on last so no outline crosses them.
+    if (labels) {
+      ctx.font = '11px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      for (const [x, y, text] of labels) { const w = ctx.measureText(text).width + 8; ctx.fillStyle = 'rgba(0,0,0,.65)'; ctx.fillRect(x - w / 2, y - 8, w, 16); ctx.fillStyle = '#fff'; ctx.fillText(text, x, y); }
     }
     ctx.restore();
   }

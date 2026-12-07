@@ -167,6 +167,7 @@ class FakeWorkflow:
             geojson_path=path,
             n_input=len(collection),
             n_analyzed=len(collection),
+            output_attributes=['chs_level', 'justification'],
         )
 
 
@@ -285,6 +286,8 @@ def test_load_raster_detect_infer_flow(gui, raster_path):
         'source': 'detected',
         'version': state['collection']['version'],
         'attribute_keys': ['asset_type', 'damage'],
+        'output_attributes': [],
+        'output_version': 0,
     }
     assert state['basemap'] is None  # detection ran on the recon raster
 
@@ -328,6 +331,9 @@ def test_load_raster_detect_infer_flow(gui, raster_path):
     assert inference.model_id == server_module.DEFAULT_GEMINI_MODEL_ID
     assert state['collection']['source'] == 'analyzed'
     assert 'chs_level' in state['collection']['attribute_keys']
+    # What the inference wrote, leading field first: the page colors by it.
+    assert state['collection']['output_attributes'] == ['chs_level', 'justification']
+    assert state['collection']['output_version'] == 1
 
     table = client.json('GET', '/api/table')
     assert table['total'] == 1
@@ -2659,3 +2665,104 @@ def test_page_script_declares_each_function_once():
     )
     assert len(declared) > 100
     assert {name for name, count in declared.items() if count > 1} == set()
+
+
+def test_results_download_in_other_formats_and_all_at_once(gui, raster_path):
+    import io
+    import sqlite3
+    import zipfile
+
+    client, srv = gui
+    client.json('POST', '/api/imagery/local', {'path': str(raster_path)})
+    client.wait_idle()
+    client.json('POST', '/api/detect', {'assets': 'building', 'source': 'recon'})
+    state = client.wait_idle()
+    assert set(state['options']['export_formats']) == {
+        'geojson',
+        'gpkg',
+        'shp',
+        'kml',
+        'csv',
+    }
+    # A detection is not an inference: nothing to color by yet.
+    assert state['collection']['output_attributes'] == []
+    assert state['collection']['output_version'] == 0
+    detected = next(r for r in state['results'] if r['name'] == 'assets_final.geojson')
+    assert detected['size'] == Path(detected['path']).stat().st_size > 0
+    url = '/api/download?path=' + detected['path']
+
+    def get(route):
+        status, ctype, raw = client.request('GET', route)
+        return status, ctype, raw, client.last_response.getheader('Content-Disposition')
+
+    status, ctype, raw, name = get(url)
+    assert status == 200 and ctype == 'application/geo+json'
+    assert name == 'attachment; filename="assets_final.geojson"'
+    assert json.loads(raw)['type'] == 'FeatureCollection'
+
+    status, ctype, raw, name = get(url + '&format=gpkg')
+    assert status == 200 and ctype == 'application/geopackage+sqlite3'
+    assert name == 'attachment; filename="assets_final.gpkg"'
+    assert raw.startswith(b'SQLite format 3')
+    exported = next((srv.state.output_dir / 'exports').glob('*/assets_final.gpkg'))
+    db = sqlite3.connect(exported)
+    assert db.execute('SELECT count(*) FROM assets_final').fetchone() == (1,)
+    db.close()
+
+    status, ctype, raw, name = get(url + '&format=shp')
+    assert status == 200 and ctype == 'application/zip'
+    assert name == 'attachment; filename="assets_final_shapefile.zip"'
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        assert {'assets_final.shp', 'assets_final.dbf', 'assets_final.prj'} <= set(
+            z.namelist()
+        )
+
+    status, ctype, raw, _ = get(url + '&format=kml')
+    assert status == 200 and b'<Placemark>' in raw and 'kml' in ctype
+    status, ctype, raw, _ = get(url + '&format=csv')
+    assert status == 200 and raw.startswith(b'\xef\xbb\xbfid,longitude,latitude')
+    client.json('GET', url + '&format=dxf', expect=400)
+    # A format does not open the door to other files:
+    client.json('GET', '/api/download?format=gpkg&path=' + str(raster_path), expect=403)
+
+    # Everything at once: asset files in the chosen format, the rest as it is.
+    status, ctype, raw, name = get('/api/download_all?format=shp')
+    assert status == 200 and ctype == 'application/zip'
+    assert name.startswith('attachment; filename="rapidtools_results_')
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        names = set(z.namelist())
+    assert {'assets_final.shp', 'assets_final.dbf'} <= names
+    assert not any(n.endswith('.geojson') for n in names)
+    status, _, raw, _ = get('/api/download_all')
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        assert 'assets_final.geojson' in z.namelist()
+    # The archive is built for the request and not kept.
+    assert not list((srv.state.output_dir / 'exports').glob('all_*.zip'))
+    client.json('GET', '/api/download_all?format=dxf', expect=400)
+
+    client.json('POST', '/api/reset', {})
+    client.json('GET', '/api/download_all', expect=404)
+
+
+def test_rapid_mapillary_token_is_downloaded_once_for_requests_that_arrive_together(
+    gui, monkeypatch
+):
+    _, srv = gui
+    downloads = []
+
+    def slow_download(self, dataset):
+        downloads.append(dataset)
+        time.sleep(0.2)
+        return 'MLY|rapid'
+
+    monkeypatch.setattr(server_module.Api, '_download_text', slow_download)
+    tokens = []
+    threads = [
+        threading.Thread(target=lambda: tokens.append(srv.api._mapillary_token()))
+        for _ in range(6)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert tokens == ['MLY|rapid'] * 6 and downloads == ['mapillary_token']

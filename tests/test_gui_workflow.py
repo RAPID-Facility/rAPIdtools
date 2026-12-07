@@ -145,6 +145,7 @@ class FakeAnalyzer:
     """Stands in for AssetAnalyzer; merges model and analyzer kwargs."""
 
     created: list = []
+    answer_attributes = ['damage_level', 'justification']
 
     def __init__(self, model, **kwargs):
         self.model = model
@@ -462,6 +463,8 @@ def test_analyze_gemini_filters_to_inference_crops(patched, raster, tmp_path):
 
     assert result.n_input == 3
     assert result.n_analyzed == 3
+    # The attributes the answers were written to, leading field first:
+    assert result.output_attributes == ['damage_level', 'justification']
     # Only the crops written for inference were analyzed:
     assert all(
         len([img for img in a.image_assets if image_filter(img)]) == 1

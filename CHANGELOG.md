@@ -9,6 +9,36 @@ minor releases may change public APIs.
 
 ### Added
 
+- **Results in other GIS formats, and all at once.** The *Files* card of the
+  GUI has a format menu for the asset files: GeoJSON, GeoPackage, zipped
+  shapefile, KML and CSV. A GeoPackage keeps full attribute names and long
+  text. A shapefile cannot, so the model prefix is dropped before names are
+  cut to 10 characters (`gemini_chs_level` becomes `chs_level`) and a note
+  in the zip lists the full names. A file that mixes points, lines and
+  polygons becomes one shapefile or GeoPackage layer for each. *Download
+  all* packs every result file into one zip, asset files in the chosen
+  format. `rapidtools.gui.exports` holds the writers (`export_assets`,
+  `write_geopackage`, `write_kml`, `write_csv`, `write_shapefiles`), which
+  need no library beyond the existing dependencies; the routes are
+  `GET /api/download?path=...&format=...` and `GET /api/download_all`.
+- **Color options in the GUI legend.** The legend shows the number of
+  assets in each class, and a gear opens its options: distinct colors or one
+  of six ordered scales (green to red, blue to red, yellow to red, light to
+  dark blue, purple to yellow, light to dark gray), the direction of the
+  scale, how solid the fill is, and a color of your own for any class.
+  Classes with an order get the green to red scale by default: numbered
+  classes, and named classes in the order the prompt lists them. Answers
+  such as `No Data` or `Unclear` keep a color off the scale, and a number
+  with many values is drawn on a continuous scale. The choices are kept by
+  the browser.
+- **Colored assets and a legend on the GUI map.** The map draws the assets
+  in the colors of the chosen attribute, with the same legend and options
+  as the image. Its layer panel has the *Color by* menu and switches for
+  the assets and their labels; before, the map drew every asset in one
+  blue.
+- `AssetAnalyzer.answer_attributes` names the attributes the last run wrote,
+  in the order of the prompt's output format, and
+  `InferenceResult.output_attributes` passes them on from the GUI workflow.
 - **Several kinds of imagery for one analysis in the GUI.** *Imagery for
   analysis* is now a list to pick one or several from: RAPID aerial imagery
   (the loaded orthomosaic), RAPID street-level imagery (Mapillary), RAPID
@@ -99,6 +129,16 @@ minor releases may change public APIs.
   run kept the half precision meant for GPU memory, which a CPU computes
   very slowly: SAM 3 needed 819 seconds for one 512-pixel crop and needs 30
   now. `device='cpu'` gets the same settings.
+- **The GUI colors assets by the result of the inference.** Once an
+  inference finishes, the overlay and legend switch to its leading result,
+  the first field of the prompt's output format that reads as a class
+  (`gemini_chs_level` for the aerial CHS prompt). Before, the attribute
+  picked after detection, usually `views`, stayed selected. A detection is
+  now drawn as outlines, or colored by asset type when it found several
+  kinds, and an attribute picked by hand is kept until the next inference
+  finishes.
+- Result files are sent in pieces, so downloading a large GeoTIFF from the
+  GUI no longer loads it into memory first.
 - **A GUI and prompt builder worded for any asset and any question.** The
   prompt the page starts with asks what the outlined asset is and what
   condition it is in, where it used to ask for a damage level. The prompt

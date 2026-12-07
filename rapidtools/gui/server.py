@@ -67,6 +67,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import gzip
+import hashlib
 import json
 import logging
 import mimetypes
@@ -91,6 +92,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from rapidtools.config import configure_logging
 from rapidtools.core import OperationCanceled, PhysicalAssetCollection
+from rapidtools.gui.exports import EXPORT_FORMATS, bundle, export_assets
 from rapidtools.gui.logging_utils import CallbackLogHandler, LogBuffer, ProgressStream
 from rapidtools.gui.notify import JobSummary, NotificationConfig, Notifier
 from rapidtools.gui.preview import (
@@ -449,6 +451,10 @@ class AppState:
         self.collection_path: Path | None = None
         self.collection_source = ''
         self.collection_version = 0
+        # Attributes the last inference wrote, leading field of the prompt
+        # first, and a counter that tells the page a new inference finished.
+        self.output_attributes: list[str] = []
+        self.output_version = 0
         self.results: list[dict[str, str]] = []
         self.status = 'Ready.'
         self.job: dict[str, Any] = {'name': None, 'status': 'idle', 'message': ''}
@@ -487,6 +493,7 @@ class AppState:
         self.mapillary_clients: dict[str, Any] = {}
         # The RAPID Mapillary token, held in memory only once it is downloaded.
         self.rapid_mapillary_token: str | None = None
+        self.rapid_token_lock = threading.Lock()
         # Decoded Mapillary coverage tiles (survey sequences), per filter.
         self.sequence_cache: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
         # Low-zoom survey overview, keyed by the RAPID-only flag.
@@ -529,6 +536,7 @@ class AppState:
         collection: PhysicalAssetCollection | None,
         source: str,
         path: Path | None = None,
+        output_attributes: list[str] | None = None,
     ) -> None:
         """
         Replace the active asset collection and bump its version counter.
@@ -540,12 +548,19 @@ class AppState:
             path (Path | None): The GeoJSON file holding the collection, which
                 the next job reads its assets from. ``None`` when it was
                 never written; a copy is then made on demand.
+            output_attributes (list[str] | None): For a collection an
+                inference just finished on, the attributes it wrote, leading
+                field of the prompt first. The page colors the assets by the
+                first of them. ``None`` for any other collection.
         """
         with self.lock:
             self.collection = collection
             self.collection_path = Path(path) if path is not None else None
             self.collection_source = source
             self.collection_version += 1
+            self.output_attributes = list(output_attributes or [])
+            if output_attributes is not None:
+                self.output_version += 1
 
     def add_result(self, label: str, path: Path | None) -> None:
         """
@@ -589,6 +604,7 @@ class AppState:
             self.collection_path = None
             self.collection_source = ''
             self.collection_version += 1
+            self.output_attributes = []
             self.results.clear()
             self.status = 'Ready.'
             self.basemap_label = ''
@@ -790,6 +806,8 @@ class AppState:
                     'source': self.collection_source,
                     'version': self.collection_version,
                     'attribute_keys': sorted(keys),
+                    'output_attributes': list(self.output_attributes),
+                    'output_version': self.output_version,
                 }
             job = dict(self.job)
             assistant = dict(self.assistant)
@@ -818,7 +836,7 @@ class AppState:
                 'busy': self.busy(),
                 'idle_s': round(time.time() - self.last_activity, 1),
                 'status': self.status,
-                'results': list(self.results),
+                'results': [{**r, 'size': _file_size(r['path'])} for r in self.results],
                 'log_seq': self.log.seq,
                 'options': {
                     'sample_rasters': list(SAMPLE_RASTERS),
@@ -832,6 +850,7 @@ class AppState:
                     'model_defaults': MODEL_DEFAULTS,
                     'basemaps': BASEMAP_PROVIDERS,
                     'imagery_sources': IMAGERY_SOURCES,
+                    'export_formats': EXPORT_FORMATS,
                     'street_classes': list(STREET_CLASS_EXAMPLES),
                     'assist_actions': list(ASSIST_ACTIONS),
                     'home': str(Path.home()),
@@ -1432,7 +1451,10 @@ class Api:
         elif step.status == 'done':
             result = step.objects['result']
             state.set_collection(
-                result.collection, 'analyzed', path=result.geojson_path
+                result.collection,
+                'analyzed',
+                path=result.geojson_path,
+                output_attributes=list(getattr(result, 'output_attributes', [])),
             )
             state.add_result('Inference results', result.geojson_path)
 
@@ -1997,22 +2019,22 @@ class Api:
         if given:
             return given
         state = self.state
-        with state.lock:
-            token = state.rapid_mapillary_token
-        if token:
-            return token
-        try:
-            token = self._download_text(MAPILLARY_TOKEN_DATASET)
-        except Exception as exc:  # noqa: BLE001 - surfaced to the browser
-            raise ApiError(
-                f'The RAPID Mapillary token could not be downloaded ({exc}). '
-                'Check the internet connection and try again.'
-            ) from exc
-        if not token:
-            raise ApiError('The RAPID Mapillary token file is empty.')
-        with state.lock:
+        # The map asks for several survey tiles at once when it opens; the
+        # lock makes the first request download the token and the others wait.
+        with state.rapid_token_lock:
+            if state.rapid_mapillary_token:
+                return state.rapid_mapillary_token
+            try:
+                token = self._download_text(MAPILLARY_TOKEN_DATASET)
+            except Exception as exc:  # noqa: BLE001 - surfaced to the browser
+                raise ApiError(
+                    f'The RAPID Mapillary token could not be downloaded ({exc}). '
+                    'Check the internet connection and try again.'
+                ) from exc
+            if not token:
+                raise ApiError('The RAPID Mapillary token file is empty.')
             state.rapid_mapillary_token = token
-        return token
+            return token
 
     def _mapillary_client(self, token: str):
         """A cached MapillaryClient for ``token`` (the RAPID token when empty)."""
@@ -2914,6 +2936,120 @@ class Api:
             raise ApiError('File is not available for download.', HTTPStatus.FORBIDDEN)
         return path
 
+    def _exports_dir(self, source: Path) -> Path:
+        """Folder the other formats of one result file are written to."""
+        tag = hashlib.sha1(str(source).encode()).hexdigest()[:8]
+        return self.state.output_dir / 'exports' / tag
+
+    def _export_format(self, query: dict[str, str]) -> str:
+        """The ``format`` of a download request, checked."""
+        fmt = str(query.get('format') or 'geojson').strip().lower()
+        if fmt not in EXPORT_FORMATS:
+            raise ApiError(
+                f'Unknown format {fmt!r}. Choose one of: {", ".join(EXPORT_FORMATS)}.'
+            )
+        return fmt
+
+    def download_file(self, query: dict[str, str]) -> tuple[Path, str]:
+        """
+        ``GET /api/download``: a result file, optionally in another format.
+
+        A GeoJSON result can be asked for as ``format=gpkg``, ``shp``, ``kml``
+        or ``csv`` (see :data:`~rapidtools.gui.exports.EXPORT_FORMATS`); it is
+        converted the first time and the copy kept under
+        ``<output_dir>/exports``. A shapefile comes as a zip of its parts.
+        Other files are sent as they are, whatever the format.
+
+        Args:
+            query (dict[str, str]): ``path`` of a registered result file and
+                an optional ``format``.
+
+        Returns:
+            tuple[Path, str]: The file to send and the name to give it.
+
+        Raises:
+            ApiError: ``403`` if the path is not a registered result, ``400``
+                for an unknown format or a file that cannot be converted.
+        """
+        source = self.download_path(query)
+        fmt = self._export_format(query)
+        if fmt == 'geojson' or source.suffix.lower() != '.geojson':
+            return source, source.name
+        folder = self._exports_dir(source)
+        try:
+            files = export_assets(source, fmt, folder)
+            if fmt == 'shp':
+                archive = folder / f'{source.stem}_shapefile.zip'
+                bundle([(f, f.name) for f in files], archive)
+                return archive, archive.name
+        except ValueError as exc:
+            raise ApiError(str(exc)) from exc
+        return files[0], files[0].name
+
+    def download_all(self, query: dict[str, str]) -> tuple[Path, str]:
+        """
+        ``GET /api/download_all``: every result file in one zip archive.
+
+        GeoJSON files are written in the requested ``format``; the parts of
+        a shapefile go into the archive directly. Imagery and other files
+        are added as they are.
+
+        Args:
+            query (dict[str, str]): Optional ``format`` for the GeoJSON files.
+
+        Returns:
+            tuple[Path, str]: The archive, which the caller deletes after
+            sending it, and the name to give it.
+
+        Raises:
+            ApiError: ``404`` when there is nothing to download, ``400`` for
+                an unknown format.
+        """
+        fmt = self._export_format(query)
+        with self.state.lock:
+            results = [dict(r) for r in self.state.results]
+        members: list[tuple[Path, str]] = []
+        for entry in results:
+            source = Path(entry['path'])
+            if not source.is_file():
+                continue
+            if fmt == 'geojson' or source.suffix.lower() != '.geojson':
+                members.append((source, source.name))
+                continue
+            try:
+                files = export_assets(source, fmt, self._exports_dir(source))
+            except ValueError:
+                # A file without assets has nothing to convert; keep it as is.
+                members.append((source, source.name))
+                continue
+            members += [(f, f.name) for f in files]
+        if not members:
+            raise ApiError('There are no files to download yet.', HTTPStatus.NOT_FOUND)
+        stamp = _dt.datetime.now().strftime('%Y%m%d_%H%M%S')
+        folder = self.state.output_dir / 'exports'
+        folder.mkdir(parents=True, exist_ok=True)
+        handle, name = tempfile.mkstemp(prefix='all_', suffix='.zip', dir=folder)
+        os.close(handle)
+        archive = bundle(members, name)
+        return archive, f'rapidtools_results_{stamp}.zip'
+
+
+_EXPORT_MIME_TYPES = {
+    '.geojson': 'application/geo+json',
+    '.gpkg': 'application/geopackage+sqlite3',
+    '.kml': 'application/vnd.google-earth.kml+xml',
+    '.csv': 'text/csv; charset=utf-8',
+    '.zip': 'application/zip',
+}
+
+
+def _file_size(path: str) -> int | None:
+    """Size of a result file in bytes, ``None`` if it is gone."""
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return None
+
 
 def _add_secret(
     params: dict[str, Any],
@@ -3316,8 +3452,14 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                     raise ApiError('No preview available.', HTTPStatus.NOT_FOUND)
                 self._send_bytes(preview.png, 'image/png')
             elif path == '/api/download':
-                target = api.download_path(query)
-                self._send_file(target, attachment=True)
+                target, name = api.download_file(query)
+                self._send_file(target, attachment=True, download_name=name)
+            elif path == '/api/download_all':
+                target, name = api.download_all(query)
+                try:
+                    self._send_file(target, attachment=True, download_name=name)
+                finally:
+                    target.unlink(missing_ok=True)
             else:
                 raise ApiError('Not found', HTTPStatus.NOT_FOUND)
         except ApiError as exc:
@@ -3461,27 +3603,46 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             # of a view it has left; there is nobody to answer.
             self.close_connection = True
 
-    def _send_file(self, path: Path, attachment: bool = False) -> None:
+    def _send_file(
+        self, path: Path, attachment: bool = False, download_name: str | None = None
+    ) -> None:
         """
         Send a file from disk, guessing its MIME type.
+
+        The file is copied to the connection in pieces, so a large image or
+        archive is never held in memory as a whole.
 
         Args:
             path (Path): The file to send.
             attachment (bool): If ``True``, add a ``Content-Disposition``
                 header so the browser downloads rather than displays it.
+            download_name (str | None): File name the browser saves it
+                under. Defaults to the name of ``path``.
 
         Raises:
             ApiError: ``404`` if ``path`` is not a file.
         """
         if not path.is_file():
             raise ApiError('Not found', HTTPStatus.NOT_FOUND)
-        content_type = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
-        if path.suffix == '.geojson':
-            content_type = 'application/geo+json'
-        headers = {}
-        if attachment:
-            headers['Content-Disposition'] = f'attachment; filename="{path.name}"'
-        self._send_bytes(path.read_bytes(), content_type, extra_headers=headers)
+        name = download_name or path.name
+        content_type = mimetypes.guess_type(name)[0] or 'application/octet-stream'
+        content_type = _EXPORT_MIME_TYPES.get(Path(name).suffix.lower(), content_type)
+        try:
+            with path.open('rb') as handle:
+                self.send_response(HTTPStatus.OK)
+                self.send_header('Content-Type', content_type)
+                self.send_header('Content-Length', str(path.stat().st_size))
+                self.send_header('Cache-Control', 'no-store')
+                if attachment:
+                    safe = name.replace('"', '').replace('\\', '')
+                    self.send_header(
+                        'Content-Disposition', f'attachment; filename="{safe}"'
+                    )
+                self.end_headers()
+                shutil.copyfileobj(handle, self.wfile, 1024 * 1024)
+        except ConnectionError:
+            # The browser canceled the download.
+            self.close_connection = True
 
 
 def _not_propagated_rapidtools_record(record: logging.LogRecord) -> bool:

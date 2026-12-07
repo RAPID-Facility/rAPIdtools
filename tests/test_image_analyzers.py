@@ -492,8 +492,12 @@ def test_analyzer_asks_fallback_model_only_about_unsure_answers(tmp_path, caplog
         fallback_when=ia.FallbackRule(answers={'class': ['No Data']}),
     )
     assert analyzer.fallback_model is second
+    assert analyzer.answer_attributes == []  # nothing was asked yet
     with caplog.at_level('INFO'):
         analyzer(col)
+    # The fields of the answers in their order; the usual layout wins over
+    # the one answer that added a note.
+    assert analyzer.answer_attributes == ['vlm_class', 'vlm_confidence']
 
     assert sorted(first.asked) == sorted(names)
     assert sorted(second.asked) == ['failed', 'kept', 'lost', 'nodata', 'unsure']
