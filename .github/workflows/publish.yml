@@ -1,0 +1,125 @@
+name: Publish
+
+# Pushing a version tag (v0.4.0, ...) builds the source distribution and the
+# wheel and uploads them to PyPI, once a maintainer has approved the run. The
+# upload uses PyPI's Trusted Publishing: there is no token in this repository,
+# and PyPI records which workflow and commit each file came from, which is the
+# "provenance" shown on the file pages.
+#
+# Running the workflow by hand (Actions > Publish > Run workflow) uploads the
+# same build to TestPyPI instead, to try the route without releasing anything.
+#
+# Set up once, outside this file:
+#   - pypi.org and test.pypi.org, project settings > Publishing: a trusted
+#     publisher with owner RAPID-Facility, repository rAPIdtools, workflow
+#     publish.yml and environment pypi (testpypi on TestPyPI). Renaming this
+#     file or the environments means changing those entries too.
+#   - GitHub, Settings > Environments > pypi: required reviewers, which is
+#     what makes a release wait for approval.
+on:
+  push:
+    tags: [ "v*" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build the distributions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Check that the tag matches the package version
+        if: github.event_name == 'push'
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          VERSION=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          if [ "$TAG" != "$VERSION" ]; then
+            echo "Tag v$TAG does not match pyproject version $VERSION" >&2
+            exit 1
+          fi
+
+      - name: Build the source distribution and the wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+
+      - name: Check the metadata and the contents of the wheel
+        run: |
+          python -m twine check --strict dist/*
+          python - <<'EOF'
+          import sys
+          import tomllib
+          import zipfile
+          from pathlib import Path
+
+          version = tomllib.loads(Path('pyproject.toml').read_text())['project']['version']
+          [wheel] = Path('dist').glob('*.whl')
+          [sdist] = Path('dist').glob('*.tar.gz')
+          names = set(zipfile.ZipFile(wheel).namelist())
+          # Files that are not Python modules and are easy to leave out.
+          needed = ['rapidtools/py.typed', 'rapidtools/gui/static/index.html']
+          problems = [f'{name} is missing from {wheel.name}' for name in needed if name not in names]
+          for built in (wheel, sdist):
+              if f'-{version}' not in built.name:
+                  problems.append(f'{built.name} is not version {version}')
+          for problem in problems:
+              print(problem, file=sys.stderr)
+          print(f'{wheel.name}: {len(names)} files; {sdist.name}')
+          sys.exit(1 if problems else 0)
+          EOF
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: distributions
+          path: dist/
+          if-no-files-found: error
+
+  # The release: waits for approval in the pypi environment.
+  pypi:
+    name: Upload to PyPI
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/rapidtools/
+    permissions:
+      id-token: write  # lets PyPI verify that this workflow is the publisher
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: distributions
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  # The trial: a manual run uploads to TestPyPI and releases nothing.
+  testpypi:
+    name: Upload to TestPyPI
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/rapidtools/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: distributions
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          # A version can be uploaded to TestPyPI only once; a second trial
+          # of the same version passes without uploading again.
+          skip-existing: true

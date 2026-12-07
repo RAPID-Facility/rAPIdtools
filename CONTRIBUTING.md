@@ -169,6 +169,17 @@ under a new version heading, setting the same version in `pyproject.toml` and
 changelog section. It refuses a tag that does not match `pyproject.toml`, and
 a `CITATION.cff` whose version or date differs from the other two files.
 
+The same tag starts the `Publish` workflow, which builds the source
+distribution and the wheel and uploads them to PyPI. The upload waits for a
+maintainer to approve it: open the run under *Actions*, press *Review
+deployments* and approve the `pypi` environment. Nothing reaches PyPI before
+that, and a version cannot be replaced once it is there, so look at the run's
+build step first. PyPI trusts this workflow directly (Trusted Publishing), so
+there is no token to keep, and the files carry provenance.
+
+To try the route without releasing, run `Publish` by hand from the *Actions*
+tab. A manual run uploads the build to TestPyPI and needs no approval.
+
 ## License
 
 rAPIdtools is released under the [BSD-3-Clause license](LICENSE). By
