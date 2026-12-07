@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import runpy
 import shutil
 import threading
@@ -2667,7 +2668,9 @@ def test_page_script_declares_each_function_once():
     assert {name for name, count in declared.items() if count > 1} == set()
 
 
-def test_results_download_in_other_formats_and_all_at_once(gui, raster_path):
+def test_results_download_in_other_formats_and_all_at_once(
+    gui, raster_path, monkeypatch
+):
     import io
     import sqlite3
     import zipfile
@@ -2726,6 +2729,18 @@ def test_results_download_in_other_formats_and_all_at_once(gui, raster_path):
     client.json('GET', '/api/download?format=gpkg&path=' + str(raster_path), expect=403)
 
     # Everything at once: asset files in the chosen format, the rest as it is.
+    # The archive is made for the request and gone by the time the download
+    # is complete, however long the removal takes: the last piece is sent
+    # after it. (Removing it afterward left it in place on Windows.)
+    removed = []
+    real_remove = server_module._remove_quietly
+
+    def slow_remove(path):
+        time.sleep(0.3)
+        removed.append(path.name)
+        real_remove(path)
+
+    monkeypatch.setattr(server_module, '_remove_quietly', slow_remove)
     status, ctype, raw, name = get('/api/download_all?format=shp')
     assert status == 200 and ctype == 'application/zip'
     assert name.startswith('attachment; filename="rapidtools_results_')
@@ -2733,11 +2748,19 @@ def test_results_download_in_other_formats_and_all_at_once(gui, raster_path):
         names = set(z.namelist())
     assert {'assets_final.shp', 'assets_final.dbf'} <= names
     assert not any(n.endswith('.geojson') for n in names)
+    assert not list((srv.state.output_dir / 'exports').glob('all_*.zip'))
     status, _, raw, _ = get('/api/download_all')
+    assert not list((srv.state.output_dir / 'exports').glob('all_*.zip'))
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         assert 'assets_final.geojson' in z.namelist()
-    # The archive is built for the request and not kept.
-    assert not list((srv.state.output_dir / 'exports').glob('all_*.zip'))
+    assert len(removed) >= 2 and all(n.startswith('all_') for n in removed)
+    # An archive left behind by a server that stopped goes with the next one.
+    stale = srv.state.output_dir / 'exports' / 'all_left_behind.zip'
+    stale.write_bytes(b'old')
+    old = time.time() - 7200
+    os.utime(stale, (old, old))
+    get('/api/download_all')
+    assert not stale.exists()
     client.json('GET', '/api/download_all?format=dxf', expect=400)
 
     client.json('POST', '/api/reset', {})

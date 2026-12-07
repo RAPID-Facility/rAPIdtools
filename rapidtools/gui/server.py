@@ -3028,6 +3028,11 @@ class Api:
         stamp = _dt.datetime.now().strftime('%Y%m%d_%H%M%S')
         folder = self.state.output_dir / 'exports'
         folder.mkdir(parents=True, exist_ok=True)
+        # An archive is removed as soon as it is sent. One that could not be,
+        # because the server stopped or another program held it, goes now.
+        for stale in folder.glob('all_*.zip'):
+            if time.time() - stale.stat().st_mtime > 3600:
+                _remove_quietly(stale)
         handle, name = tempfile.mkstemp(prefix='all_', suffix='.zip', dir=folder)
         os.close(handle)
         archive = bundle(members, name)
@@ -3041,6 +3046,16 @@ _EXPORT_MIME_TYPES = {
     '.csv': 'text/csv; charset=utf-8',
     '.zip': 'application/zip',
 }
+
+
+def _remove_quietly(path: Path) -> None:
+    """Delete a file if it is there and can be deleted."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        # Windows refuses while another program, such as a virus scanner,
+        # has the file open. It is removed with the next download instead.
+        logger.debug(f'Could not remove {path.name}: {exc}')
 
 
 def _file_size(path: str) -> int | None:
@@ -3456,10 +3471,9 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 self._send_file(target, attachment=True, download_name=name)
             elif path == '/api/download_all':
                 target, name = api.download_all(query)
-                try:
-                    self._send_file(target, attachment=True, download_name=name)
-                finally:
-                    target.unlink(missing_ok=True)
+                self._send_file(
+                    target, attachment=True, download_name=name, delete=True
+                )
             else:
                 raise ApiError('Not found', HTTPStatus.NOT_FOUND)
         except ApiError as exc:
@@ -3604,7 +3618,11 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _send_file(
-        self, path: Path, attachment: bool = False, download_name: str | None = None
+        self,
+        path: Path,
+        attachment: bool = False,
+        download_name: str | None = None,
+        delete: bool = False,
     ) -> None:
         """
         Send a file from disk, guessing its MIME type.
@@ -3618,6 +3636,11 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 header so the browser downloads rather than displays it.
             download_name (str | None): File name the browser saves it
                 under. Defaults to the name of ``path``.
+            delete (bool): Remove the file once it is read, for an archive
+                made for this request. The last piece is held back until the
+                file is gone, so whoever has received the whole download
+                finds nothing left behind; Windows also cannot delete a file
+                that is still open.
 
         Raises:
             ApiError: ``404`` if ``path`` is not a file.
@@ -3627,6 +3650,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
         name = download_name or path.name
         content_type = mimetypes.guess_type(name)[0] or 'application/octet-stream'
         content_type = _EXPORT_MIME_TYPES.get(Path(name).suffix.lower(), content_type)
+        piece = 1024 * 1024
         try:
             with path.open('rb') as handle:
                 self.send_response(HTTPStatus.OK)
@@ -3639,10 +3663,19 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                         'Content-Disposition', f'attachment; filename="{safe}"'
                     )
                 self.end_headers()
-                shutil.copyfileobj(handle, self.wfile, 1024 * 1024)
+                last = handle.read(piece)
+                while following := handle.read(piece):
+                    self.wfile.write(last)
+                    last = following
+            if delete:
+                _remove_quietly(path)
+            self.wfile.write(last)
         except ConnectionError:
             # The browser canceled the download.
             self.close_connection = True
+        finally:
+            if delete:
+                _remove_quietly(path)
 
 
 def _not_propagated_rapidtools_record(record: logging.LogRecord) -> bool:
